@@ -248,7 +248,7 @@ func (dl *DebridLink) UpdateTorrent(t *types.Torrent) error {
 	}
 	data := dt[0]
 	status := types.TorrentStatusDownloading
-	if data.Status == 100 {
+	if isFinished(data) {
 		status = types.TorrentStatusDownloaded
 	}
 	name := utils.RemoveInvalidChars(data.Name)
@@ -437,22 +437,31 @@ func (dl *DebridLink) GetDownloadUncached() bool {
 	return dl.DownloadUncached
 }
 
+const (
+	// statusFinished is the seedbox status of a finished torrent.
+	statusFinished = 100
+	// maxListPages bounds the /seedbox/list walk if pagination misbehaves.
+	maxListPages = 1000
+)
+
 func (dl *DebridLink) GetTorrents() ([]*types.Torrent, error) {
 	page := 0
 	perPage := 100
 	torrents := make([]*types.Torrent, 0)
 	var fetchErr error
-	for {
-		t, err := dl.getTorrents(page, perPage)
+	for page < maxListPages {
+		t, next, err := dl.getTorrents(page, perPage)
 		if err != nil {
 			fetchErr = err
 			break
 		}
-		if len(t) == 0 {
+		torrents = append(torrents, t...)
+		// t holds finished torrents only, so an empty t can sit before
+		// more pages. next comes from what the API listed instead.
+		if next <= page {
 			break
 		}
-		torrents = append(torrents, t...)
-		page++
+		page = next
 	}
 	if fetchErr != nil {
 		return torrents, fetchErr
@@ -538,9 +547,11 @@ func (dl *DebridLink) RefreshDownloadLinks() error {
 	return dl.accountsManager.RefreshLinks(dl.fetchDownloadLinks)
 }
 
-func (dl *DebridLink) getTorrents(page, perPage int) ([]*types.Torrent, error) {
+// getTorrents returns the finished torrents on one /seedbox/list page and the
+// next page to read, or -1 when this was the last one.
+func (dl *DebridLink) getTorrents(page, perPage int) ([]*types.Torrent, int, error) {
 	torrents := make([]*types.Torrent, 0)
-	var res torrentInfo
+	var res torrentListResponse
 
 	params := map[string]string{
 		"page":    fmt.Sprintf("%d", page),
@@ -549,24 +560,31 @@ func (dl *DebridLink) getTorrents(page, perPage int) ([]*types.Torrent, error) {
 
 	resp, err := dl.doGet("/seedbox/list", params, &res)
 	if err != nil {
-		return torrents, err
+		return torrents, -1, err
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return torrents, fmt.Errorf("debridlink API error: Status: %d", resp.StatusCode)
+		return torrents, -1, fmt.Errorf("debridlink API error: Status: %d", resp.StatusCode)
 	}
 
 	if !res.Success || res.Value == nil {
-		return nil, fmt.Errorf("error getting torrents")
+		return nil, -1, fmt.Errorf("error getting torrents")
 	}
 
 	data := *res.Value
 
 	if len(data) == 0 {
-		return torrents, nil
+		return torrents, -1, nil
+	}
+	// The API may cap perPage below what we ask for, so a short page is not
+	// proof of the last one. Trust its pagination; without one, read on
+	// until a page comes back empty.
+	next := page + 1
+	if res.Pagination != nil {
+		next = res.Pagination.Next
 	}
 	for _, t := range data {
-		if t.Status != 100 {
+		if !isFinished(t) {
 			continue
 		}
 		torrent := &types.Torrent{
@@ -611,7 +629,14 @@ func (dl *DebridLink) getTorrents(page, perPage int) ([]*types.Torrent, error) {
 		torrents = append(torrents, torrent)
 	}
 
-	return torrents, nil
+	return torrents, next, nil
+}
+
+// isFinished reports whether a torrent's files can be read. Status 100 is
+// finished, but a seeding torrent reports another status, so downloadPercent
+// decides too.
+func isFinished(t _torrentInfo) bool {
+	return t.Status == statusFinished || t.DownloadPercent >= 100
 }
 
 func (dl *DebridLink) CheckFile(ctx context.Context, _, link string) error {
@@ -659,7 +684,11 @@ func (dl *DebridLink) GetProfile() (*types.Profile, error) {
 		return nil, fmt.Errorf("error getting user info")
 	}
 	data := *res.Value
-	expiration := time.Unix(data.PremiumLeft, 0)
+	// premiumLeft is seconds left, not a timestamp.
+	expiration := time.Time{}
+	if data.PremiumLeft > 0 {
+		expiration = time.Now().Add(time.Duration(data.PremiumLeft) * time.Second)
+	}
 	profile := &types.Profile{
 		Id:         1,
 		Username:   data.Username,

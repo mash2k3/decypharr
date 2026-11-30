@@ -64,3 +64,16 @@ type DownloadLinksResponse APIResponse[[]struct {
 	Host        string `json:"host"`
 	Size        int    `json:"size"`
 }]
+
+type pagination struct {
+	Page  int `json:"page"`
+	Pages int `json:"pages"`
+	Next  int `json:"next"`
+}
+
+// torrentListResponse is a /seedbox/list page. next is -1 on the last page.
+type torrentListResponse struct {
+	Success    bool            `json:"success"`
+	Value      *[]_torrentInfo `json:"value"`
+	Pagination *pagination     `json:"pagination"`
+}
