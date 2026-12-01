@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
 )
@@ -195,5 +196,104 @@ func TestRetrySwitchKeepsResultTransient(t *testing.T) {
 	})
 	if err == nil || IsArticleNotFoundError(err) {
 		t.Fatalf("err = %v, want transient (a timed out, never answered)", err)
+	}
+}
+
+// widen gives a test pool n slots (failoverTestClient makes them 1).
+func widen(pp *ProviderPool, n int) {
+	pp.slots = make(chan struct{}, n)
+	pp.max = n
+}
+
+// Balanced weighs speed: an idle fast provider is asked first; the slow one
+// once the fast one is busy enough that it would deliver later
+// ((slots in use + 1) x time per MB / max).
+func TestBalancedPrefersFastProviderUntilBusy(t *testing.T) {
+	providers := []config.UsenetProvider{
+		{Host: "slow.example.com", MaxConnections: 10},
+		{Host: "fast.example.com", MaxConnections: 10},
+	}
+	client, _ := failoverTestClient(t, providers)
+	client.balanced = true
+	slow, fast := client.pools["slow.example.com"], client.pools["fast.example.com"]
+	widen(slow, 10)
+	widen(fast, 10)
+	for range 20 {
+		slow.recordSpeed(1<<20, 500*time.Millisecond)
+		fast.recordSpeed(1<<20, 100*time.Millisecond)
+	}
+	first := func() string { return client.balancedOrder(context.Background(), providerExclusions{}, false)[0].Host }
+	for range 6 {
+		if got := first(); got != "fast.example.com" {
+			t.Fatalf("idle: %s first", got)
+		}
+	}
+	for range 5 { // (5+1) x 100 = 600 > slow (0+1) x 500
+		fast.slots <- struct{}{}
+	}
+	if got := first(); got != "slow.example.com" {
+		t.Fatalf("fast busy: %s first", got)
+	}
+}
+
+// A provider not measured yet counts as the fastest measured one (so it is
+// tried), small bodies don't move the average, and one slow sample doesn't
+// sideline a provider for good: the verdict fades and it is asked again.
+func TestBalancedSpeedUnmeasuredAndFade(t *testing.T) {
+	now := time.Now()
+	old := nowFunc
+	nowFunc = func() time.Time { return now }
+	defer func() { nowFunc = old }()
+	providers := []config.UsenetProvider{
+		{Host: "a.example.com", MaxConnections: 10},
+		{Host: "b.example.com", MaxConnections: 10},
+	}
+	client, _ := failoverTestClient(t, providers)
+	client.balanced = true
+	a, b := client.pools["a.example.com"], client.pools["b.example.com"]
+	widen(a, 10)
+	widen(b, 10)
+	first := func() string { return client.balancedOrder(context.Background(), providerExclusions{}, false)[0].Host }
+	a.recordSpeed(1<<20, 100*time.Millisecond)
+	a.recordSpeed(1000, time.Second) // ignored
+	if v, _ := a.speedFaded(now); v < 99 || v > 101 {
+		t.Fatalf("speed %v, want 100", v)
+	}
+	a.slots <- struct{}{}
+	if got := first(); got != "b.example.com" {
+		t.Fatalf("unmeasured b not tried: %s first", got)
+	}
+	b.recordSpeed(1<<20, 3*time.Second) // one slow fetch
+	a.slots <- struct{}{}               // a: (2+1) x 100 = 300 vs b 3000
+	if got := first(); got != "a.example.com" {
+		t.Fatalf("fresh slow verdict: %s first", got)
+	}
+	now = now.Add(4 * time.Minute)
+	a.recordSpeed(1<<20, 100*time.Millisecond)
+	if got := first(); got != "b.example.com" {
+		t.Fatalf("after 4 min: %s first, b never re-measured", got)
+	}
+}
+
+// Only successful bodies count, and a sample left on a connection by a
+// failed request is not credited to the next one.
+func TestBodySampleCreditedOnlyOnSuccess(t *testing.T) {
+	providers := []config.UsenetProvider{{Host: "a.example.com", MaxConnections: 1}}
+	client, _ := failoverTestClient(t, providers)
+	pool := client.pools["a.example.com"]
+	_ = client.ExecuteWithFailover(context.Background(), func(conn *Connection) error {
+		conn.bodySampleBytes, conn.bodySampleDur = 1<<20, 900*time.Millisecond
+		return &Error{Type: ErrorTypeArticleNotFound, Message: "gone"}
+	})
+	_ = client.ExecuteWithFailover(context.Background(), func(conn *Connection) error { return nil })
+	if v, _ := pool.speedFaded(time.Now()); v != 0 {
+		t.Fatalf("failed request's sample credited: %v ms/MB", v)
+	}
+	_ = client.ExecuteWithFailover(context.Background(), func(conn *Connection) error {
+		conn.bodySampleBytes, conn.bodySampleDur = 1<<20, 200*time.Millisecond
+		return nil
+	})
+	if v, _ := pool.speedFaded(time.Now()); v < 199 || v > 201 {
+		t.Fatalf("speed %v, want 200", v)
 	}
 }
