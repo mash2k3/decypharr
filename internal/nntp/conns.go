@@ -242,6 +242,20 @@ type Connection struct {
 	// and a peer that stopped reading blocked a "1.5s" ping for 10s. Only the
 	// goroutine that owns the connection touches it.
 	writeTimeout time.Duration
+
+	// bodySample: the decoded size and duration of the last article body
+	// this checkout downloaded, for the provider's speed (balanced mode).
+	// Owned by the goroutine holding the connection; read once by
+	// takeBodySample.
+	bodySampleBytes int64
+	bodySampleDur   time.Duration
+}
+
+// takeBodySample returns and clears the last body download's size and time.
+func (c *Connection) takeBodySample() (int64, time.Duration) {
+	n, d := c.bodySampleBytes, c.bodySampleDur
+	c.bodySampleBytes, c.bodySampleDur = 0, 0
+	return n, d
 }
 
 func (c *Connection) recordBodyUsage(bytes int64) {
@@ -611,6 +625,7 @@ func (c *Connection) GetDecodedBody(messageID string) ([]byte, error) {
 // GetDecodedBodyWithMetadata retrieves and decodes the article body while also
 // returning the parsed yEnc metadata from the same pass.
 func (c *Connection) GetDecodedBodyWithMetadata(messageID string) ([]byte, *YencMetadata, error) {
+	started := time.Now()
 	messageID = FormatMessageID(messageID)
 	if err := c.sendCommandArg("BODY", messageID); err != nil {
 		return nil, nil, NewConnectionError(fmt.Errorf("failed to send BODY command: %w", err))
@@ -638,6 +653,7 @@ func (c *Connection) GetDecodedBodyWithMetadata(messageID string) ([]byte, *Yenc
 		return nil, nil, classifyTransferError("streaming yenc decode failed", err)
 	}
 	decoded := output.Bytes()
+	c.bodySampleBytes, c.bodySampleDur = n, time.Since(started)
 
 	return decoded, metadataFromDecoder(dec, nil), nil
 }
@@ -655,6 +671,7 @@ type YencPart struct {
 // StreamBodyPart is StreamBody that also returns the article's yEnc part
 // number (0 when the header has none).
 func (c *Connection) StreamBodyPart(messageID string, w io.Writer) (int64, YencPart, error) {
+	started := time.Now()
 	messageID = FormatMessageID(messageID)
 	if err := c.sendCommandArg("BODY", messageID); err != nil {
 		return 0, YencPart{}, NewConnectionError(fmt.Errorf("failed to send BODY command: %w", err))
@@ -678,6 +695,7 @@ func (c *Connection) StreamBodyPart(messageID string, w io.Writer) (int64, YencP
 	if err != nil {
 		return n, part, classifyTransferError("streaming yenc decode failed", err)
 	}
+	c.bodySampleBytes, c.bodySampleDur = n, time.Since(started)
 	return n, part, nil
 }
 

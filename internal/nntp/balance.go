@@ -2,9 +2,11 @@ package nntp
 
 import (
 	"context"
+	"math"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
 )
@@ -16,9 +18,12 @@ func LoadBalanced(mode string) bool {
 }
 
 // balancedOrder returns the eligible primaries (the caller never asks it
-// for the backup tier, which keeps priority order), least loaded first
-// (slots in use over max), starting the scan of equal loads at a rotating
-// position so idle providers take turns. Providers the request's
+// for the backup tier, which keeps priority order), the one expected to
+// deliver soonest first: (slots in use + 1) x its recent time per MB /
+// max. A fast provider with free slots takes the work; a slow one gets
+// requests once the fast ones are busy, and a slow verdict fades over
+// about a minute so the provider is asked and re-measured again. Equal
+// scores start at a rotating position so idle providers take turns. Providers the request's
 // miss hint says keep lacking this file's articles go last: still asked,
 // never skipped, so "missing on every provider" proof is unchanged.
 func (c *Client) balancedOrder(ctx context.Context, exclusions providerExclusions, useBackups bool) []config.UsenetProvider {
@@ -38,14 +43,37 @@ func (c *Client) balancedOrder(ctx context.Context, exclusions providerExclusion
 		rotated[i] = eligible[(start+i)%n]
 	}
 	type load struct {
-		busy, max int
-		demoted   bool
+		score   float64
+		demoted bool
 	}
 	hint := missHintFrom(ctx)
+	now := nowFunc()
+	speeds := make([]float64, n)
+	fades := make([]float64, n)
+	fastest := 0.0
+	for i, p := range rotated {
+		speeds[i], fades[i] = c.pools[p.Host].speedFaded(now)
+		if speeds[i] > 0 && (fastest == 0 || speeds[i] < fastest) {
+			fastest = speeds[i]
+		}
+	}
+	if fastest == 0 {
+		fastest = 1
+	}
 	loads := make([]load, n)
 	for i, p := range rotated {
 		pp := c.pools[p.Host]
-		loads[i] = load{busy: len(pp.slots), max: max(pp.max, 1)}
+		// An unmeasured provider counts as fast as the fastest measured
+		// one, so it gets asked and measured; an old slow verdict drifts
+		// back toward the fastest.
+		s := speeds[i]
+		if s <= 0 {
+			s = fastest
+		}
+		if s > fastest {
+			s = fastest + (s-fastest)*fades[i]
+		}
+		loads[i] = load{score: float64(len(pp.slots)+1) * s / float64(max(pp.max, 1))}
 		if hint != nil {
 			loads[i].demoted = hint.demoted(p.Host)
 		}
@@ -59,13 +87,68 @@ func (c *Client) balancedOrder(ctx context.Context, exclusions providerExclusion
 		if la.demoted != lb.demoted {
 			return lb.demoted
 		}
-		return la.busy*lb.max < lb.busy*la.max
+		return la.score < lb.score
 	})
 	out := make([]config.UsenetProvider, n)
 	for i, j := range idx {
 		out[i] = rotated[j]
 	}
 	return out
+}
+
+// speedAlpha weighs each new sample in a provider's time per MB;
+// speedMinBytes: smaller bodies are mostly round trip and not counted;
+// speedFade: a speed measured this long ago counts e^-1 as much.
+const (
+	speedAlpha    = 0.2
+	speedMinBytes = 64 << 10
+	speedFade     = time.Minute
+)
+
+// nowFunc is the clock for speed ages (tests move it).
+var nowFunc = time.Now
+
+// recordSpeed adds one delivered article body to the provider's time per MB.
+func (pp *ProviderPool) recordSpeed(n int64, d time.Duration) {
+	if n < speedMinBytes || d <= 0 {
+		return
+	}
+	sample := float64(d) / float64(time.Millisecond) / (float64(n) / (1 << 20))
+	for {
+		old := pp.msPerMB.Load()
+		next := sample
+		if cur := math.Float64frombits(old); cur > 0 {
+			next = cur + speedAlpha*(sample-cur)
+		}
+		if pp.msPerMB.CompareAndSwap(old, math.Float64bits(next)) {
+			pp.speedAt.Store(nowFunc().UnixNano())
+			return
+		}
+	}
+}
+
+// speedFaded returns the provider's time per MB (0 = not measured) and the
+// weight that measurement still carries at now.
+func (pp *ProviderPool) speedFaded(now time.Time) (msPerMB, fade float64) {
+	fade = 1
+	if at := pp.speedAt.Load(); at > 0 {
+		if age := now.Sub(time.Unix(0, at)); age > 0 {
+			fade = math.Exp(-float64(age) / float64(speedFade))
+		}
+	}
+	return math.Float64frombits(pp.msPerMB.Load()), fade
+}
+
+// noteBodySpeed credits the article body conn just downloaded (if any) to
+// its provider's speed.
+func (c *Client) noteBodySpeed(conn *Connection, provider config.UsenetProvider) {
+	if conn == nil {
+		return
+	}
+	n, d := conn.takeBodySample()
+	if pp, ok := c.pools[provider.Host]; ok && n > 0 {
+		pp.recordSpeed(n, d)
+	}
 }
 
 // missDemote: after this many "no such article" answers for one file, a

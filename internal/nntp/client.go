@@ -37,6 +37,12 @@ type ProviderPool struct {
 	guard     providerGuard
 	closed    chan struct{}
 	closeOnce sync.Once
+
+	// msPerMB is a moving average of the time per MB of article bodies the
+	// provider delivered (float64 bits; 0 = not measured), speedAt when it
+	// was last updated (unix ns). Balanced mode orders by it (balance.go).
+	msPerMB atomic.Uint64
+	speedAt atomic.Int64
 }
 
 // Client manages a pool of NNTP connections.
@@ -460,6 +466,7 @@ func (c *Client) ExecuteWithFailover(ctx context.Context, fn func(conn *Connecti
 		// behavior stay identical to the original path.
 		pendingErr := c.safeExecute(currentConn, fn)
 		if pendingErr == nil {
+			c.noteBodySpeed(currentConn, currentProvider)
 			c.returnOrReleaseConn(currentConn, currentProvider)
 			if hint != nil {
 				hint.hit(currentProvider.Host)
@@ -544,6 +551,7 @@ func (c *Client) ExecuteWithFailover(ctx context.Context, fn func(conn *Connecti
 
 		// Success
 		if err == nil {
+			c.noteBodySpeed(currentConn, currentProvider)
 			c.returnOrReleaseConn(currentConn, currentProvider)
 			if hint != nil {
 				hint.hit(currentProvider.Host)
@@ -611,6 +619,7 @@ func (c *Client) returnOrReleaseConn(conn *Connection, provider config.UsenetPro
 	if conn == nil {
 		return
 	}
+	conn.takeBodySample() // a sample left by a failed request isn't the next one's
 	if conn.IsClosed() {
 		c.release(conn)
 	} else {
