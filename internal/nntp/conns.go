@@ -249,13 +249,69 @@ type Connection struct {
 	// takeBodySample.
 	bodySampleBytes int64
 	bodySampleDur   time.Duration
+
+	// Pipelining (pipeline.go): read-ahead requests sharing this connection
+	// send and read in turn. tailSent/tailDone are the last queued
+	// request's "command sent" and "answer read" signals; guarded by pmu,
+	// which also guards bodySample* (several requests may finish on one
+	// connection). riders/shareBroken are guarded by the pool's mu.
+	pmu                sync.Mutex
+	tailSent, tailDone chan struct{}
+	riders             int
+	shareBroken        bool
 }
 
 // takeBodySample returns and clears the last body download's size and time.
 func (c *Connection) takeBodySample() (int64, time.Duration) {
+	c.pmu.Lock()
+	defer c.pmu.Unlock()
 	n, d := c.bodySampleBytes, c.bodySampleDur
 	c.bodySampleBytes, c.bodySampleDur = 0, 0
 	return n, d
+}
+
+func (c *Connection) setBodySample(n int64, d time.Duration) {
+	c.pmu.Lock()
+	c.bodySampleBytes, c.bodySampleDur = n, d
+	c.pmu.Unlock()
+}
+
+// turn queues one command on the connection: send runs once the command
+// before it was sent, and turn returns once the answer before it was read,
+// so the caller reads its own answer next. onTurn (if set) runs then: from
+// that moment the request is really on the wire. finish(clean) must be
+// called exactly once after reading; when the answer was not read cleanly
+// the connection is closed first, so a request queued behind fails instead
+// of reading the rest of this answer as its own. Without pipelining there
+// is never anything queued and turn costs two channel operations.
+func (c *Connection) turn(send func() error, onTurn func()) (finish func(clean bool), err error) {
+	c.pmu.Lock()
+	prevSent, prevDone := c.tailSent, c.tailDone
+	sent, done := make(chan struct{}), make(chan struct{})
+	c.tailSent, c.tailDone = sent, done
+	c.pmu.Unlock()
+	finish = func(clean bool) {
+		if !clean {
+			_ = c.Close()
+		}
+		close(done)
+	}
+	if prevSent != nil {
+		<-prevSent
+	}
+	err = send()
+	close(sent)
+	if err == nil && prevDone != nil {
+		<-prevDone
+	}
+	if err != nil {
+		finish(false)
+		return nil, err
+	}
+	if onTurn != nil {
+		onTurn()
+	}
+	return finish, nil
 }
 
 func (c *Connection) recordBodyUsage(bytes int64) {
@@ -640,7 +696,7 @@ func (c *Connection) GetDecodedBodyWithMetadata(messageID string) ([]byte, *Yenc
 		return nil, nil, classifyNNTPError(code, string(message))
 	}
 
-	dec := nntpyenc.AcquireDecoder(c.reader)
+	dec := nntpyenc.AcquireDecoder(&articleReader{c: c, lineStart: true})
 	// Always release decoder back to pool, even on panic
 	defer nntpyenc.ReleaseDecoder(dec)
 
@@ -653,7 +709,7 @@ func (c *Connection) GetDecodedBodyWithMetadata(messageID string) ([]byte, *Yenc
 		return nil, nil, classifyTransferError("streaming yenc decode failed", err)
 	}
 	decoded := output.Bytes()
-	c.bodySampleBytes, c.bodySampleDur = n, time.Since(started)
+	c.setBodySample(n, time.Since(started))
 
 	return decoded, metadataFromDecoder(dec, nil), nil
 }
@@ -671,11 +727,26 @@ type YencPart struct {
 // StreamBodyPart is StreamBody that also returns the article's yEnc part
 // number (0 when the header has none).
 func (c *Connection) StreamBodyPart(messageID string, w io.Writer) (int64, YencPart, error) {
-	started := time.Now()
+	return c.StreamBodyPartTurn(messageID, w, nil)
+}
+
+// StreamBodyPartTurn is StreamBodyPart on a connection read-ahead may share
+// (pipelining): onTurn runs when this request's answer is next on the wire,
+// i.e. once the answers queued before it have been read.
+func (c *Connection) StreamBodyPartTurn(messageID string, w io.Writer, onTurn func()) (_ int64, _ YencPart, err error) {
 	messageID = FormatMessageID(messageID)
-	if err := c.sendCommandArg("BODY", messageID); err != nil {
+	var started time.Time
+	finish, err := c.turn(func() error { return c.sendCommandArg("BODY", messageID) }, func() {
+		started = time.Now()
+		if onTurn != nil {
+			onTurn()
+		}
+	})
+	if err != nil {
 		return 0, YencPart{}, NewConnectionError(fmt.Errorf("failed to send BODY command: %w", err))
 	}
+	clean := false
+	defer func() { finish(clean) }()
 
 	code, message, err := c.readResponseCodeWithDeadline(timeouts.StreamBodyTimeout)
 	if err != nil {
@@ -683,10 +754,11 @@ func (c *Connection) StreamBodyPart(messageID string, w io.Writer) (int64, YencP
 	}
 
 	if code != 222 {
+		clean = true // a status answer only: the next answer follows it
 		return 0, YencPart{}, classifyNNTPError(code, string(message))
 	}
 
-	dec := nntpyenc.AcquireDecoder(c.reader)
+	dec := nntpyenc.AcquireDecoder(&articleReader{c: c, lineStart: true})
 	// Always release decoder back to pool, even on panic
 	defer nntpyenc.ReleaseDecoder(dec)
 	n, err := c.copyBodyWithIdleDeadline(w, dec, timeouts.StreamBodyTimeout)
@@ -695,8 +767,55 @@ func (c *Connection) StreamBodyPart(messageID string, w io.Writer) (int64, YencP
 	if err != nil {
 		return n, part, classifyTransferError("streaming yenc decode failed", err)
 	}
-	c.bodySampleBytes, c.bodySampleDur = n, time.Since(started)
+	clean = true
+	c.setBodySample(n, time.Since(started))
 	return n, part, nil
+}
+
+// articleReader hands a yEnc decoder one article's raw body: the bytes up
+// to and including the ".\r\n" terminator line, then io.EOF. The decoders
+// buffer ahead in chunks; reading the connection directly they would also
+// swallow (and drop) the start of the next answer, which with pipelining is
+// already arriving. Bytes past the terminator stay in c.reader for the next
+// request. (Ported from cli_debrid's built-in engine, where pipelining
+// exposed it.)
+type articleReader struct {
+	c         *Connection
+	pending   []byte // rest of the last line read (into c.reader's buffer)
+	lineStart bool   // the next byte starts a line
+	done      bool   // the terminator was read
+}
+
+func (a *articleReader) Read(p []byte) (n int, err error) {
+	for n < len(p) {
+		if len(a.pending) == 0 {
+			if a.done {
+				if n > 0 {
+					return n, nil
+				}
+				return 0, io.EOF
+			}
+			if n > 0 && a.c.reader.Buffered() == 0 {
+				return n, nil // don't wait for the network with data in hand
+			}
+			line, err := a.c.reader.ReadSlice('\n')
+			if err != nil && err != bufio.ErrBufferFull && len(line) == 0 {
+				if n > 0 {
+					return n, nil
+				}
+				return 0, err
+			}
+			if a.lineStart && len(line) == 3 && line[0] == '.' && line[1] == '\r' && line[2] == '\n' {
+				a.done = true
+			}
+			a.lineStart = len(line) > 0 && line[len(line)-1] == '\n'
+			a.pending = line
+		}
+		k := copy(p[n:], a.pending)
+		a.pending = a.pending[k:]
+		n += k
+	}
+	return n, nil
 }
 
 // readDotBytes reads dot-terminated NNTP data using textproto.DotReader

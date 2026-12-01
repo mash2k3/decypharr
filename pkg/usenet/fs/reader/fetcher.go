@@ -354,9 +354,6 @@ func (sf *SegmentFetcher) fetchBody(downloadCtx context.Context, seg *SegmentMet
 	expected := seg.SegmentDataStart + seg.Bytes
 	promise, _ := downloadCtx.Value(promiseKey{}).(*fetchPromise)
 	return sf.client.ExecuteWithFailover(nntp.WithMissHint(downloadCtx, &sf.miss), func(conn *nntp.Connection) error {
-		if promise != nil {
-			promise.onWire.CompareAndSwap(0, time.Now().UnixNano())
-		}
 		stopCancel := context.AfterFunc(downloadCtx, func() {
 			_ = conn.Close()
 		})
@@ -369,7 +366,15 @@ func (sf *SegmentFetcher) fetchBody(downloadCtx context.Context, seg *SegmentMet
 		}
 
 		// Stream the decoded body into the chosen tier.
-		n, part, err := conn.StreamBodyPart(messageID, writer)
+		// onWire is set when this request's answer is next on the wire: a
+		// pipelined read-ahead may still be queued behind others on a
+		// shared connection, and a playback read must not wait for it as
+		// if it were already downloading (joinOrHedge).
+		n, part, err := conn.StreamBodyPartTurn(messageID, writer, func() {
+			if promise != nil {
+				promise.onWire.CompareAndSwap(0, time.Now().UnixNano())
+			}
+		})
 		if err != nil {
 			writer.Discard()
 			if ctxErr := downloadCtx.Err(); ctxErr != nil {
@@ -526,7 +531,9 @@ func (sf *SegmentFetcher) prefetchOne(segIdx int) {
 		return
 	}
 
-	fetchCtx, cancel := context.WithTimeout(nntp.WithWorkClass(sf.ctx, nntp.WorkClassBackground), sf.config.DownloadTimeout)
+	// Read-ahead may share a connection with other read-ahead when
+	// pipelining is on (nntp.WithPipeline); playback reads never do.
+	fetchCtx, cancel := context.WithTimeout(nntp.WithPipeline(nntp.WithWorkClass(sf.ctx, nntp.WorkClassBackground)), sf.config.DownloadTimeout)
 	err := sf.Fetch(fetchCtx, segIdx)
 	cancel()
 

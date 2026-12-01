@@ -43,6 +43,12 @@ type ProviderPool struct {
 	// was last updated (unix ns). Balanced mode orders by it (balance.go).
 	msPerMB atomic.Uint64
 	speedAt atomic.Int64
+
+	// ridable: checked-out read-ahead connections other read-ahead may
+	// share (pipelining, pipeline.go); rideSignal is closed when a place on
+	// one may have opened. Both guarded by mu.
+	ridable    []*Connection
+	rideSignal chan struct{}
 }
 
 // Client manages a pool of NNTP connections.
@@ -73,7 +79,10 @@ type Client struct {
 	// provider of a tier is tried first instead of the highest-priority
 	// one with a free slot. rr rotates the start among equal loads.
 	balanced bool
-	rr       atomic.Uint64
+	// pipelineDepth: read-ahead requests that may share one connection
+	// (Usenet.PipelineDepth; 1 = off). See pipeline.go.
+	pipelineDepth int
+	rr            atomic.Uint64
 
 	// TCP socket buffer sizes (bytes) applied to every new connection. 0 means
 	// "leave OS autotuning untouched". Sized from cfg.Usenet.Socket*Buffer.
@@ -302,6 +311,10 @@ func NewClient(cfg *config.Config, metricStores ...*hybrid.Store) (*Client, erro
 	if cm.balanced {
 		cm.logger.Info().Msg("primary providers: balanced load")
 	}
+	cm.pipelineDepth = NormalizePipelineDepth(cfg.Usenet.PipelineDepth)
+	if cm.pipelineDepth > 1 {
+		cm.logger.Info().Int("depth", cm.pipelineDepth).Msg("read-ahead pipelining on")
+	}
 	cm.repairPool = cm.newRepairPool(cfg.Repair.NNTPConnectionPercent)
 	cm.interactive = newInteractiveState(cfg)
 	cm.logInteractiveConfig(cfg)
@@ -333,6 +346,9 @@ func (c *Client) StartProviderMonitor(testSegments func() []string) {
 func (c *Client) put(conn *Connection, provider config.UsenetProvider) {
 	if conn == nil {
 		return
+	}
+	if !c.leaveShared(conn, false) {
+		return // other read-ahead is still using it; the last one puts it
 	}
 
 	pp, ok := c.pools[provider.Host]
@@ -376,6 +392,12 @@ func (c *Client) put(conn *Connection, provider config.UsenetProvider) {
 // release closes a connection without returning it (for error cases)
 func (c *Client) release(conn *Connection) {
 	if conn != nil {
+		if !c.leaveShared(conn, true) {
+			// Shared and still in use: close it so the requests queued on
+			// it fail now; the last one to leave frees the slot.
+			_ = conn.Close()
+			return
+		}
 		c.releaseConnectionBudget(conn)
 		_ = conn.Close()
 		if pp, ok := c.pools[conn.address]; ok {
@@ -667,6 +689,14 @@ func (c *Client) safeExecute(conn *Connection, fn func(conn *Connection) error) 
 // others only take overflow. Balanced mode (Usenet.PrimaryLoadMode) tries
 // the least-loaded provider of the tier first; see balancedOrder.
 func (c *Client) getAnyAvailableConnection(ctx context.Context, exclusions providerExclusions) (*Connection, config.UsenetProvider, error) {
+	share := c.mayShare(ctx)
+	if share {
+		// Read-ahead first joins a connection already carrying read-ahead
+		// (pipelining). It takes no slot, so no budget either.
+		if conn, provider, ok := c.rideAny(ctx, exclusions); ok {
+			return conn, provider, nil
+		}
+	}
 	if err := c.waitBackgroundBudget(ctx); err != nil {
 		return nil, config.UsenetProvider{}, err
 	}
@@ -735,6 +765,9 @@ func (c *Client) getAnyAvailableConnection(ctx context.Context, exclusions provi
 			}
 			c.markConnectionBudget(conn, ctx)
 			budgetReserved = false
+			if share {
+				c.offer(pp, conn)
+			}
 			return conn, provider, nil
 		default:
 			// Pool at capacity, try next provider
@@ -761,13 +794,20 @@ func (c *Client) getAnyAvailableConnection(ctx context.Context, exclusions provi
 			eligible = append(eligible, provider)
 		}
 	}
-	conn, provider, err := c.raceForConnection(ctx, eligible)
+	conn, provider, shared, err := c.raceForConnection(ctx, eligible, share)
 	if err != nil {
 		releaseBudget()
 		return nil, provider, err
 	}
+	if shared {
+		releaseBudget() // a place on another request's connection: no slot of its own
+		return conn, provider, nil
+	}
 	c.markConnectionBudget(conn, ctx)
 	budgetReserved = false
+	if share {
+		c.offer(c.pools[provider.Host], conn)
+	}
 	return conn, provider, nil
 }
 
@@ -779,11 +819,15 @@ func (c *Client) getAnyAvailableConnection(ctx context.Context, exclusions provi
 // the receiver loop always terminates, and any extra connections won by multiple
 // goroutines are properly returned to the pool — preventing slot leaks under heavy
 // concurrent import load.
-func (c *Client) raceForConnection(ctx context.Context, eligible []config.UsenetProvider) (*Connection, config.UsenetProvider, error) {
+//
+// share (read-ahead with pipelining on): a place on a shared connection
+// freeing up also wins (shared=true), not only a slot.
+func (c *Client) raceForConnection(ctx context.Context, eligible []config.UsenetProvider, share bool) (*Connection, config.UsenetProvider, bool, error) {
 	type result struct {
 		conn     *Connection
 		provider config.UsenetProvider
 		err      error
+		shared   bool
 	}
 
 	innerCtx, cancel := context.WithCancel(ctx)
@@ -802,12 +846,29 @@ func (c *Client) raceForConnection(ctx context.Context, eligible []config.Usenet
 				return
 			}
 
-			// Block waiting for slot (respects context)
-			select {
-			case pp.slots <- struct{}{}:
-				// Got slot
-			case <-innerCtx.Done():
-				return // Context cancelled before we got a slot — no send needed
+			// Block waiting for slot (respects context); read-ahead with
+			// pipelining also takes a place on a shared connection.
+			for got := false; !got; {
+				var rideCh <-chan struct{}
+				if share {
+					rideCh = pp.rideWait()
+					if conn := c.ride(pp); conn != nil {
+						select {
+						case resultCh <- result{conn: conn, provider: p, shared: true}:
+						case <-innerCtx.Done():
+							c.put(conn, p) // leaves the shared connection
+						}
+						return
+					}
+				}
+				select {
+				case pp.slots <- struct{}{}:
+					got = true // Got slot
+				case <-rideCh:
+					// a shared place may have opened: look again
+				case <-innerCtx.Done():
+					return // Context cancelled before we got a slot — no send needed
+				}
 			}
 
 			// Check if context was cancelled while we were waiting
@@ -821,7 +882,7 @@ func (c *Client) raceForConnection(ctx context.Context, eligible []config.Usenet
 			if err != nil {
 				<-pp.slots // Release slot on error
 				select {
-				case resultCh <- result{nil, p, err}:
+				case resultCh <- result{provider: p, err: err}:
 				case <-innerCtx.Done():
 				}
 				return
@@ -830,7 +891,7 @@ func (c *Client) raceForConnection(ctx context.Context, eligible []config.Usenet
 			// Send the result; if the inner context was already cancelled (another
 			// goroutine won), return our connection to the pool immediately.
 			select {
-			case resultCh <- result{conn, p, nil}:
+			case resultCh <- result{conn: conn, provider: p}:
 				// Slot is still held — the receiver will call returnOrReleaseConn.
 			case <-innerCtx.Done():
 				c.put(conn, p) // releases slot
@@ -853,6 +914,7 @@ func (c *Client) raceForConnection(ctx context.Context, eligible []config.Usenet
 	//  - Errors are collected so we can return a meaningful error if there is no winner.
 	var winConn *Connection
 	var winProvider config.UsenetProvider
+	var winShared bool
 	var lastErr error
 
 	for {
@@ -861,17 +923,18 @@ func (c *Client) raceForConnection(ctx context.Context, eligible []config.Usenet
 			if !ok {
 				// Channel closed — all goroutines have finished.
 				if winConn != nil {
-					return winConn, winProvider, nil
+					return winConn, winProvider, winShared, nil
 				}
 				if lastErr != nil {
-					return nil, config.UsenetProvider{}, lastErr
+					return nil, config.UsenetProvider{}, false, lastErr
 				}
-				return nil, config.UsenetProvider{}, ErrNoProviderConnection
+				return nil, config.UsenetProvider{}, false, ErrNoProviderConnection
 			}
 			if r.err == nil && r.conn != nil {
 				if winConn == nil {
 					winConn = r.conn
 					winProvider = r.provider
+					winShared = r.shared
 					cancel() // Tell losing goroutines to stop ASAP.
 				} else {
 					// Extra winner arrived before cancel propagated — release it.
@@ -891,7 +954,7 @@ func (c *Client) raceForConnection(ctx context.Context, eligible []config.Usenet
 					}
 				}
 			}()
-			return nil, config.UsenetProvider{}, ctx.Err()
+			return nil, config.UsenetProvider{}, false, ctx.Err()
 		}
 	}
 }

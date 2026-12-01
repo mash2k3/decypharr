@@ -417,7 +417,15 @@
                                                     <option value="fill">Fill first (default)</option>
                                                     <option value="balanced">Balanced</option>
                                                 </select>
-                                                <span class="text-sm opacity-70">Fill first uses the highest-priority primary until it is full. Balanced spreads requests over all primaries by how busy each is. Backups are only used for articles the primaries don't have, in both modes. Only use Balanced when every primary is an unlimited account: a block (pay per GB) account set as a primary would carry a share of all traffic and burn its data, so put block accounts as Backup. Applies after a restart.</span>
+                                                <span class="text-sm opacity-70">Fill first uses the highest-priority primary until it is full. Balanced sends each request to the primary expected to deliver it soonest, from how busy and how fast each has been, so a slow server only gets requests once the fast ones are busy. Backups are only used for articles the primaries don't have, in both modes. Only use Balanced when every primary is an unlimited account: a block (pay per GB) account set as a primary would carry a share of all traffic and burn its data, so put block accounts as Backup. Applies after a restart.</span>
+                                            </div>
+                                            <div>
+                                                <label class="label" for="usenet.pipeline_depth">
+                                                    <span class="font-medium">Read-ahead Requests per Connection</span>
+                                                </label>
+                                                <input type="number" class="input w-full" name="usenet.pipeline_depth"
+                                                       id="usenet.pipeline_depth" min="1" max="4" placeholder="1">
+                                                <span class="text-sm opacity-70">Up to this many read-ahead article requests share one connection, each sent while the one before is still arriving, so the connection never waits a round trip between articles: the same speed from fewer connections. Playback reads never share, so the first picture after a seek is as fast as with it off. Measured: 2 roughly doubles read-ahead per connection; above 2 nothing is gained and the first seconds after a seek fill slower (at 4, up to about 0.3 s more). A missing or slow article delays the one queued behind it. 1 = off (default), 2 recommended, up to 4. Applies after a restart.</span>
                                             </div>
                                             <div>
                                                 <label class="label" for="usenet.read_ahead">

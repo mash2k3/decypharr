@@ -81,6 +81,13 @@ type Usenet struct {
 	// max) is tried first, rotating between equal ones. Backups are never part
 	// of it; failover and "missing on every provider" proof are unchanged.
 	PrimaryLoadMode string `json:"primary_load_mode,omitempty"`
+	// PipelineDepth lets up to this many read-ahead requests share one
+	// connection: each sends its BODY while the answer before it is still
+	// arriving (NNTP pipelining), so the connection never waits a round trip
+	// between articles. Playback reads never share. 0/1 = off (default),
+	// max 4; 2 recommended (above it nothing is gained and the first
+	// seconds after a seek fill slower).
+	PipelineDepth int `json:"pipeline_depth,omitempty"`
 	// InteractivePoolReserveEnabled opts into dynamic NNTP pool reservation during
 	// sustained playback reads. When active, background parse/repair/stat work is
 	// capped so streaming keeps headroom. Default off.
@@ -358,6 +365,11 @@ func (c *Config) applyUsenetEnvVars() {
 	}
 	if mode := getEnv("USENET__PRIMARY_LOAD_MODE"); mode != "" {
 		c.Usenet.PrimaryLoadMode = mode
+	}
+	if depth := getEnv("USENET__PIPELINE_DEPTH"); depth != "" {
+		if v, err := strconv.Atoi(depth); err == nil {
+			c.Usenet.PipelineDepth = v
+		}
 	}
 	if preCacheOnOpen := getEnv("USENET__PRE_CACHE_ON_OPEN"); preCacheOnOpen != "" {
 		c.Usenet.PreCacheOnOpen = parseBool(preCacheOnOpen)

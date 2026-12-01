@@ -264,7 +264,7 @@ func TestBalancedSpeedUnmeasuredAndFade(t *testing.T) {
 		t.Fatalf("unmeasured b not tried: %s first", got)
 	}
 	b.recordSpeed(1<<20, 3*time.Second) // one slow fetch
-	a.slots <- struct{}{}                // a: (2+1) x 100 = 300 vs b 3000
+	a.slots <- struct{}{}               // a: (2+1) x 100 = 300 vs b 3000
 	if got := first(); got != "a.example.com" {
 		t.Fatalf("fresh slow verdict: %s first", got)
 	}
