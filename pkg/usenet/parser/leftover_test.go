@@ -3,6 +3,7 @@ package parser
 import (
 	"testing"
 
+	"github.com/Tensai75/nzbparser"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
@@ -35,5 +36,52 @@ func TestLeftoverOnly(t *testing.T) {
 		if got := leftoverOnly(files, c.failed) != nil; got != c.reject {
 			t.Errorf("%s: reject=%v, want %v", c.name, got, c.reject)
 		}
+	}
+}
+
+func TestAbsentPar2Content(t *testing.T) {
+	const mb = 1 << 20
+	desc := func(name string, size uint64) Par2FileDesc { return Par2FileDesc{FileName: name, FileLength: size} }
+	group := func(name string) FileGroup {
+		return FileGroup{BaseName: name, ActualFilename: name, Files: []nzbparser.NzbFile{{Filename: name}}}
+	}
+	kept := func(name string, size int64) storage.NZBFile { return storage.NZBFile{Name: name, Size: size} }
+
+	// Movie NZB posting only the sample of the film its PAR2 lists.
+	descs := []Par2FileDesc{desc("Movie.2024.mkv", 3000*mb), desc("Movie.2024.sample.mkv", 60*mb)}
+	got, name := absentPar2Content(descs, []FileGroup{group("Movie.2024.sample.mkv")},
+		[]storage.NZBFile{kept("Movie.2024.sample.mkv", 60*mb)})
+	if got != 3000*mb || name != "Movie.2024.mkv" {
+		t.Fatalf("sample-only: %d %q", got, name)
+	}
+	if leftoverOnly([]storage.NZBFile{kept("Movie.2024.sample.mkv", 60*mb)}, got) == nil {
+		t.Fatal("sample-only NZB not rejected")
+	}
+
+	// Season pack missing one episode: absent, but the episodes that are
+	// there are as large, so leftoverOnly lets it through.
+	descs = []Par2FileDesc{desc("Show.S01E01.mkv", 900*mb), desc("Show.S01E02.mkv", 900*mb), desc("Show.S01E03.mkv", 900*mb)}
+	eps := []storage.NZBFile{kept("Show.S01E01.mkv", 900*mb), kept("Show.S01E03.mkv", 900*mb)}
+	got, _ = absentPar2Content(descs, []FileGroup{group("Show.S01E01.mkv"), group("Show.S01E03.mkv")}, eps)
+	if got != 900*mb || leftoverOnly(eps, got) != nil {
+		t.Fatalf("pack missing one episode rejected (absent %d)", got)
+	}
+
+	// Only a side file is absent: nothing counts.
+	descs = []Par2FileDesc{desc("Clip.mkv", 10*mb), desc("Clip.nfo", 50*mb)}
+	if got, _ := absentPar2Content(descs, []FileGroup{group("Clip.mkv")}, []storage.NZBFile{kept("Clip.mkv", 10*mb)}); got != 0 {
+		t.Fatalf("absent nfo counted: %d", got)
+	}
+
+	// The main file is posted under an obfuscated name PAR2 can't match: it
+	// could be the "absent" one, so nothing counts.
+	descs = []Par2FileDesc{desc("Movie.2024.mkv", 3000*mb)}
+	if got, _ := absentPar2Content(descs, []FileGroup{group("a8f3c1d9e2.bin")}, nil); got != 0 {
+		t.Fatalf("obfuscated posting counted as absent: %d", got)
+	}
+
+	// No PAR2: nothing to compare.
+	if got, _ := absentPar2Content(nil, []FileGroup{group("x.mkv")}, nil); got != 0 {
+		t.Fatal("no PAR2 but absent content")
 	}
 }

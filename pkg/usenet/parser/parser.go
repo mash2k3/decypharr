@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"html"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -76,6 +77,70 @@ func leftoverOnly(files []storage.NZBFile, largestFailedGroup int64) error {
 	}
 	return fmt.Errorf("main archive failed to parse (%d MB unreadable); largest other file that parsed is %d MB",
 		largestFailedGroup>>20, largestKept>>20)
+}
+
+func largestFileSize(files []storage.NZBFile) int64 {
+	var n int64
+	for _, f := range files {
+		n = max(n, f.Size)
+	}
+	return n
+}
+
+// par2SideFile: files whose absence says nothing about the release.
+var par2SideFile = regexp.MustCompile(`(?i)\.(par2|nfo|txt|sfv|srr|nzb|md5|url|jpe?g|png|srt|sub|idx|ass)$`)
+
+// absentPar2Content returns the length and name of the largest non-side
+// file the PAR2 index lists that the NZB doesn't post (0 when none). Posted
+// groups PAR2 can't name could be any absent file, so absent files only
+// count when there are more of them than such groups.
+func absentPar2Content(descs []Par2FileDesc, groups []FileGroup, kept []storage.NZBFile) (int64, string) {
+	if len(descs) == 0 {
+		return 0, ""
+	}
+	key := func(name string) string { return strings.ToLower(path.Base(strings.ReplaceAll(name, "\\", "/"))) }
+	listed := make(map[string]bool, len(descs))
+	for _, d := range descs {
+		listed[key(d.FileName)] = true
+	}
+	posted := map[string]bool{}
+	unmatched := 0
+	for _, g := range groups {
+		names := []string{g.ActualFilename, g.BaseName}
+		for _, f := range g.Files {
+			names = append(names, f.Filename)
+		}
+		known := false
+		for _, n := range names {
+			if n == "" {
+				continue
+			}
+			posted[key(n)] = true
+			known = known || listed[key(n)]
+		}
+		if !known {
+			unmatched++
+		}
+	}
+	for _, f := range kept {
+		posted[key(f.Name)] = true
+	}
+	absent := 0
+	var largest int64
+	var name string
+	for _, d := range descs {
+		if posted[key(d.FileName)] {
+			continue
+		}
+		absent++
+		if !par2SideFile.MatchString(d.FileName) && int64(d.FileLength) > largest {
+			largest, name = int64(d.FileLength), d.FileName
+		}
+	}
+	if absent <= unmatched {
+		return 0, ""
+	}
+	return largest, name
 }
 
 func groupBytes(g *FileGroup) int64 {
@@ -1035,6 +1100,18 @@ func (p *NZBParser) processFileGroups(ctx context.Context, groups map[string]*Fi
 		p.logger.Warn().Err(err).Int("kept_files", len(files)).Msg("Rejecting NZB: main archive failed and only a small leftover parsed")
 		p.incomplete = err
 		return nil
+	}
+	// Same for a file the PAR2 index lists that the NZB never posts: a movie
+	// NZB carrying only the sample of the film its PAR2 describes would put
+	// the sample in the library.
+	if absent, name := absentPar2Content(p.par2Descs, fileGroups, files); absent > 0 && ctx.Err() == nil {
+		if leftoverOnly(files, absent) != nil {
+			err := fmt.Errorf("%q (%d MB) is listed in the PAR2 index but not posted in the NZB; largest file that parsed is %d MB",
+				name, absent>>20, largestFileSize(files)>>20)
+			p.logger.Warn().Err(err).Int("kept_files", len(files)).Msg("Rejecting NZB: main file not posted and only a small leftover parsed")
+			p.incomplete = err
+			return nil
+		}
 	}
 
 	// Count deferred archives
