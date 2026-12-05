@@ -125,6 +125,10 @@ type RARParser struct {
 	manager       *nntp.Client
 	maxConcurrent int
 	logger        zerolog.Logger
+	// slicedVolumes: the volumes were cut out of an outer archive, so one
+	// volume's segments can come from several NZB files whose article
+	// numbers overlap. Keep them in volume order instead of sorting by number.
+	slicedVolumes bool
 }
 
 // NewRARParser creates a new RAR parser
@@ -218,6 +222,18 @@ func (p *RARParser) Process(ctx context.Context, group *FileGroup, password stri
 		}
 	}
 
+	return p.buildFiles(archiveInfo, baseSegments, volumeInfos, getGroupsList(group.Groups), password, filename, group.BaseName)
+}
+
+// buildFiles turns a parsed archive into the files it serves: each stored
+// member mapped onto baseSegments, which hold the volumes back to back.
+func (p *RARParser) buildFiles(
+	archiveInfo *RARArchiveInfo,
+	baseSegments []storage.NZBSegment,
+	volumeInfos []storage.ArchiveVolumeInfo,
+	groups []string,
+	password, filename, label string,
+) ([]*storage.NZBFile, error) {
 	// Check if archive has encrypted headers and we couldn't parse it
 	if archiveInfo.IsHeaderEncrypted && len(archiveInfo.Files) == 0 {
 		return nil, fmt.Errorf("RAR archive has encrypted headers; password required or incorrect")
@@ -229,7 +245,7 @@ func (p *RARParser) Process(ctx context.Context, group *FileGroup, password stri
 	// keeps its Cues) is cut off and players refuse it.
 	if grown := growVolumesToRARParts(baseSegments, volumeInfos, archiveInfo.Files); grown > 0 {
 		p.logger.Warn().
-			Str("group", group.BaseName).
+			Str("group", label).
 			Int("volumes", grown).
 			Msg("RAR volume sizes were underestimated; grew them to the data their headers declare")
 	}
@@ -316,7 +332,7 @@ func (p *RARParser) Process(ctx context.Context, group *FileGroup, password stri
 		file := &storage.NZBFile{
 			Name:          name,
 			InternalPath:  rarFile.Name,
-			Groups:        getGroupsList(group.Groups),
+			Groups:        groups,
 			Segments:      fileSegments, // Direct segment list with offsets!
 			Password:      password,
 			FileType:      fileType,
@@ -1329,9 +1345,11 @@ func (p *RARParser) buildSegmentsForFile(
 		}
 
 		// Ensure part segments are ordered by their segment number.
-		sort.Slice(partSegments, func(i, j int) bool {
-			return partSegments[i].Number < partSegments[j].Number
-		})
+		if !p.slicedVolumes {
+			sort.Slice(partSegments, func(i, j int) bool {
+				return partSegments[i].Number < partSegments[j].Number
+			})
+		}
 
 		// Append with correct file offsets
 		for i := range partSegments {
@@ -1409,8 +1427,10 @@ func (p *RARParser) buildSegmentsForVolumePart(
 		overlapStart := max(segStart, absoluteStartOffset)
 		overlapEnd := min(segEnd, absoluteEndOffset)
 
-		// Calculate offset within the NNTP segment where we start reading
-		segmentDataStart := overlapStart - segStart
+		// Calculate offset within the NNTP segment where we start reading.
+		// A base segment can itself be a window of its article (a volume cut
+		// out of an outer archive): offsets are relative to that window.
+		segmentDataStart := seg.SegmentDataStart + overlapStart - segStart
 
 		// Bytes we'll read from this segment
 		bytesToRead := overlapEnd - overlapStart + 1

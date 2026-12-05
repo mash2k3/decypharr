@@ -150,6 +150,9 @@ func (r *rarReader) loadNextSegment() error {
 			return fmt.Errorf("failed to fetch segment: %w", err)
 		}
 
+		if volume.Sliced {
+			data = sliceWindow(data, segment.SegmentDataStart, segment.Bytes)
+		}
 		r.currentSegmentData = data
 		r.currentSegmentOffset = 0
 		r.currentSegmentIndex++
@@ -846,4 +849,19 @@ func (p *RARParser) readRAR4HeaderFromStream(stream *rarReader) (*rar4Header, er
 	}
 
 	return &header, nil
+}
+
+// sliceWindow returns data[start:start+n], clamped to data.
+func sliceWindow(data []byte, start, n int64) []byte {
+	if start < 0 {
+		start = 0
+	}
+	if start > int64(len(data)) {
+		return nil
+	}
+	end := int64(len(data))
+	if n >= 0 && start+n < end {
+		end = start + n
+	}
+	return data[start:end]
 }

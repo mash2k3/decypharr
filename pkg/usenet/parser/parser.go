@@ -1066,6 +1066,11 @@ func (p *NZBParser) processFileGroups(ctx context.Context, groups map[string]*Fi
 			}
 			return nil
 		}
+		switch g.Type {
+		case storage.NZBFileTypeRar, storage.NZBFileTypeSevenZip, storage.NZBFileTypeZip, storage.NZBFileTypeUnknown:
+			// A RAR set stored inside the archive: open it in place.
+			files = p.unnestRAR(ctx, files, password, 0)
+		}
 		return files
 	})
 
