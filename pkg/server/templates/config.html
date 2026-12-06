@@ -501,9 +501,10 @@
                                                            name="usenet.stream_in_memory" id="usenet.stream_in_memory">
                                                     <div>
                                                         <span class="font-medium">Stream in RAM only</span>
-                                                        <div class="label-text-alt">Keep streams in RAM instead of the disk buffer.
-                                                            Saves SSD wear; a part pushed out of RAM is downloaded again.
-                                                            Raise Buffer Memory to 2GB or more for several streams at once</div>
+                                                        <div class="label-text-alt">Usenet files are never written to the disk buffer or the
+                                                            mount cache; debrid files still use the mount cache. Saves SSD wear;
+                                                            a part pushed out of RAM is downloaded again. Leave off if your caches
+                                                            are on a hard drive</div>
                                                     </div>
                                                 </label>
                                             </div>

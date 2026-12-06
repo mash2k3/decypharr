@@ -534,3 +534,34 @@ func TestScanDiskCandidates_KeepsLoadedItemWithCorruptMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestMemoryOnlyItemSize(t *testing.T) {
+	const mb = 1 << 20
+	if got := memoryOnlyItemSize(16*mb, 4*mb); got != 80*mb {
+		t.Fatalf("16 MB read-ahead, 4 MB chunks: want 4x each = 80 MB, got %d MB", got/mb)
+	}
+	if got := memoryOnlyItemSize(1*mb, 1*mb); got != 64*mb {
+		t.Fatalf("small read-ahead should use the 64 MB floor, got %d MB", got/mb)
+	}
+	if got := memoryOnlyItemSize(1024*mb, 64*mb); got != 512*mb {
+		t.Fatalf("huge read-ahead should cap at 512 MB, got %d MB", got/mb)
+	}
+}
+
+func TestMemoryOnlyItemWritesNoMetadata(t *testing.T) {
+	cacheDir := t.TempDir()
+	c := newTestCache(cacheDir)
+	item := &CacheItem{cache: c, key: "entry/video.mkv", memoryOnly: true, info: ItemInfo{Size: 10}}
+	item.markMetadataDirty()
+	item.flushMetadata(true)
+	if item.metaDirty.Load() {
+		t.Fatal("memory-only flush should leave metadata clean")
+	}
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("memory-only item wrote %d entries under the cache dir", len(entries))
+	}
+}

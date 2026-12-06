@@ -131,9 +131,10 @@ type Usenet struct {
 	DiskBufferPath                  string `json:"disk_buffer_path,omitempty"`                   // Path for disk buffer storage (empty = main_path/usenet/streams)
 
 	// StreamInMemory keeps usenet streams in RAM only: nothing is written to
-	// DiskBufferPath, and a segment pushed out of RAM is downloaded again if
-	// it is read. Saves SSD wear on setups that stream all day. Off by
-	// default; buffer_memory caps the RAM all streams use together.
+	// DiskBufferPath, and usenet files skip the DFS mount cache too (debrid
+	// files still use it). A part pushed out of RAM is downloaded again if it
+	// is read. Saves SSD wear on setups that stream all day. Off by default;
+	// buffer_memory caps the RAM each layer uses.
 	StreamInMemory bool `json:"stream_in_memory,omitempty"`
 
 	// BufferMemory caps the total RAM the usenet streaming buffers hold across
