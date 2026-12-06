@@ -1317,6 +1317,7 @@ class ConfigManager {
         const minEl = document.querySelector('[name="usenet.interactive_pool_reserve_min"]');
         const maxEl = document.querySelector('[name="usenet.interactive_pool_reserve_max"]');
         const preCacheEl = document.querySelector('[name="usenet.pre_cache_on_open"]');
+        const streamInMemoryEl = document.querySelector('[name="usenet.stream_in_memory"]');
 
         return {
             providers: providers,
@@ -1342,6 +1343,7 @@ class ConfigManager {
             import_availability_sample_percent: parseInt(document.querySelector('[name="usenet.import_availability_sample_percent"]')?.value) || 1,
             disk_buffer_path: document.querySelector('[name="usenet.disk_buffer_path"]')?.value || "",
             buffer_memory: document.querySelector('[name="usenet.buffer_memory"]')?.value || "",
+            stream_in_memory: streamInMemoryEl ? streamInMemoryEl.checked : (savedUsenet.stream_in_memory ?? false),
             deobfuscate_mode: document.querySelector('[name="usenet.deobfuscate_mode"]')?.value || ""
         };
     }
@@ -1921,6 +1923,7 @@ class ConfigManager {
             'import_availability_sample_percent': usenet.import_availability_sample_percent,
             'disk_buffer_path': usenet.disk_buffer_path,
             'buffer_memory': usenet.buffer_memory,
+            'stream_in_memory': usenet.stream_in_memory,
             'deobfuscate_mode': usenet.deobfuscate_mode
         };
 

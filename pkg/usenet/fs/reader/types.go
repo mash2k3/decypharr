@@ -133,6 +133,10 @@ type Config struct {
 	// segment decodes shorter than its slot, so the owner can re-measure the
 	// layout. The read itself is served with zeros past the segment's data.
 	OnShortTail func()
+
+	// MemoryOnly keeps downloaded segments in RAM only: nothing is written
+	// to DiskPath. Segments pushed out of RAM are downloaded again if read.
+	MemoryOnly bool
 }
 
 // DefaultConfig returns a ReaderConfig with sensible defaults.
@@ -191,6 +195,13 @@ func WithMaxDisk(bytes int64) Option {
 func WithDiskPath(path string) Option {
 	return func(c *Config) {
 		c.DiskPath = path
+	}
+}
+
+// WithMemoryOnly keeps segments in RAM only (see Config.MemoryOnly).
+func WithMemoryOnly(on bool) Option {
+	return func(c *Config) {
+		c.MemoryOnly = on
 	}
 }
 

@@ -139,8 +139,11 @@ func NewSegmentCache(
 
 	// Resolve a fresh per-cache disk directory. We own it for the cache's
 	// lifetime and remove it on Close. The buffer's disk file lives inside.
+	// MemoryOnly streams have no disk directory at all.
 	diskPath := config.DiskPath
-	if diskPath == "" {
+	if config.MemoryOnly {
+		diskPath = ""
+	} else if diskPath == "" {
 		var err error
 		diskPath, err = os.MkdirTemp("", "usenet-cache-*")
 		if err != nil {
@@ -164,9 +167,17 @@ func NewSegmentCache(
 	// before any read/write can trigger a pool-driven punch.
 	var sc *SegmentCache
 
+	memorySize := int64(bufferMemorySize)
+	diskFile := ""
+	if config.MemoryOnly {
+		memorySize = memoryOnlyStreamSize(totalSize, segCount, config.PrefetchAhead)
+	} else {
+		diskFile = filepath.Join(diskPath, "segments.bin")
+	}
 	buf, err := usenetBufferPool().NewBuffer(buffer.Config{
-		MemorySize: bufferMemorySize,
-		DiskPath:   filepath.Join(diskPath, "segments.bin"),
+		MemorySize: memorySize,
+		MemoryOnly: config.MemoryOnly,
+		DiskPath:   diskFile,
 		TotalSize:  totalSize,
 		// Only fires if the usenet pool is given a disk limit (off by default —
 		// usenet bounds disk via its own sliding-window sweep). If a pool-driven
@@ -180,7 +191,9 @@ func NewSegmentCache(
 	})
 	if err != nil {
 		cancel()
-		_ = os.RemoveAll(diskPath)
+		if diskPath != "" {
+			_ = os.RemoveAll(diskPath)
+		}
 		return nil, fmt.Errorf("create buffer: %w", err)
 	}
 
@@ -219,6 +232,24 @@ func NewSegmentCache(
 	go sc.sweepLoop()
 
 	return sc, nil
+}
+
+// memoryOnlyStreamSize is a MemoryOnly stream's RAM ceiling: the read-ahead
+// window plus some history behind the read position, so prefetched segments
+// aren't pushed out before they're read. Between 64 MB and 512 MB; the pool's
+// buffer_memory budget still bounds all streams together.
+func memoryOnlyStreamSize(totalSize int64, segCount, prefetchAhead int) int64 {
+	const (
+		history = 32 << 20
+		floor   = 64 << 20
+		ceiling = 512 << 20
+	)
+	segSize := int64(750 * 1024)
+	if segCount > 0 && totalSize > 0 {
+		segSize = max(totalSize/int64(segCount), 1)
+	}
+	size := int64(prefetchAhead)*segSize*2 + history
+	return min(max(size, floor), ceiling)
 }
 
 // computeOffsets calculates cumulative byte offsets for segment lookup.
