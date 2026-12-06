@@ -212,6 +212,14 @@ func (s *Store) recover() error {
 	if err != nil {
 		return err
 	}
+	if n := s.log.truncatedTail; n > 0 {
+		s.logger.Warn().
+			Str("path", s.log.path).
+			Int64("bytes", n).
+			Str("backup", s.log.tailBackup).
+			Int("records", s.index.Len()).
+			Msg("Store ended in a record that was only partly written; cut it off and kept the records before it")
+	}
 	return nil
 }
 
