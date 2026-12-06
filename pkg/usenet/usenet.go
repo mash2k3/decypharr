@@ -602,7 +602,9 @@ func (u *Usenet) checkNZBAvailability(ctx context.Context, nzb *storage.NZB) err
 // gated by the NNTP client's repair bank so concurrent probes don't starve
 // streaming traffic.
 func (u *Usenet) CheckFile(ctx context.Context, nzoID, filename string) error {
-	file, err := u.getFile(nzoID, filename)
+	// Probes come in bulk (a repair sweep checks thousands of files), so
+	// don't leave each meta file in the page cache.
+	file, err := u.getFileUncached(nzoID, filename)
 	if err != nil {
 		return fmt.Errorf("failed to get file: %w", err)
 	}
@@ -755,7 +757,23 @@ func (u *Usenet) Close() error {
 }
 
 func (u *Usenet) getFile(nzoID, filename string) (*storage.NZBFile, error) {
-	nzb, err := u.nzbStorage.GetNZB(nzoID)
+	return u.lookupFile(nzoID, filename, false)
+}
+
+// getFileUncached is getFile for bulk one-off reads: the meta file is
+// dropped from the page cache after it is read.
+func (u *Usenet) getFileUncached(nzoID, filename string) (*storage.NZBFile, error) {
+	return u.lookupFile(nzoID, filename, true)
+}
+
+func (u *Usenet) lookupFile(nzoID, filename string, dropCache bool) (*storage.NZBFile, error) {
+	var nzb *storage.NZB
+	var err error
+	if dropCache {
+		nzb, err = u.nzbStorage.GetNZBUncached(nzoID)
+	} else {
+		nzb, err = u.nzbStorage.GetNZB(nzoID)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("metadata load failed: %w", err)
 	}
