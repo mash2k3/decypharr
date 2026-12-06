@@ -36,7 +36,7 @@ type FS struct {
 	maxConcurrent int          // Max concurrent connections per reader
 	prefetchSize  int64        // Prefetch size in bytes
 	logger        zerolog.Logger
-	onShortTail   func()       // See reader.Config.OnShortTail
+	onShortTail   func() // See reader.Config.OnShortTail
 }
 
 // Option configures the filesystem
@@ -245,6 +245,7 @@ func (f *FS) createNewReaderForVolume(vol *types.Volume) (PrefetchableReaderAt, 
 		reader.WithMaxConnections(readerConfig.MaxConnections),
 		reader.WithPrefetchAhead(readerConfig.PrefetchAhead),
 		reader.WithDiskPath(readerConfig.DiskPath),
+		reader.WithMemoryOnly(cfg.Usenet.StreamInMemory),
 		reader.WithLogger(f.logger),
 	}
 	if f.onShortTail != nil {

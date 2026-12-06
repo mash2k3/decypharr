@@ -129,7 +129,20 @@ type Config struct {
 	// caller-initiated Discard (the caller already knows). Called off the
 	// read/write path with no buffer lock held; must not call back into the
 	// buffer in a way that blocks.
+	//
+	// In MemoryOnly mode it also fires when a block is dropped from RAM to
+	// make room, since the bytes are then gone for good.
 	OnEvict func(off, length int64)
+
+	// MemoryOnly keeps the buffer entirely in RAM: no disk file is created,
+	// and when the cache is full the least recently written block is
+	// dropped instead of being written to disk. A dropped block's bytes
+	// stop being present (ReadAt returns ErrNotPresent) and OnEvict reports
+	// the range so the caller can fetch it again. For data that is cheap to
+	// re-fetch and mostly read once, such as usenet streams, this trades a
+	// rare re-download for no disk writes at all. DiskPath, TotalSize's
+	// sparse file and InitialRanges are ignored.
+	MemoryOnly bool
 }
 
 // Buffer is the public type. Methods are safe for concurrent use.
@@ -143,8 +156,14 @@ type Buffer struct {
 	// onEvict mirrors Config.OnEvict; called after a pool-driven punch.
 	onEvict func(off, length int64)
 
-	file     *os.File
-	diskTemp bool // remove the file on Close
+	file     *os.File // nil in MemoryOnly mode
+	diskTemp bool     // remove the file on Close
+
+	// memoryOnly mirrors Config.MemoryOnly. pendingEvicts collects the
+	// ranges of blocks dropped under b.mu, so onEvict can be called once
+	// the lock is released.
+	memoryOnly    bool
+	pendingEvicts []Range
 
 	// mu guards blocks, the LRU list, bytesInRAM, and ranges. Reads
 	// (ReadAt, HasRange, Present, Stats) take RLock so multiple readers
@@ -227,6 +246,22 @@ func newBuffer(p *Pool, cfg Config) (*Buffer, error) {
 	}
 	if cfg.TotalSize < 0 {
 		return nil, ErrOutOfRange
+	}
+
+	if cfg.MemoryOnly {
+		b := &Buffer{
+			cfg:        cfg,
+			pool:       p,
+			onEvict:    cfg.OnEvict,
+			memoryOnly: true,
+			blocks:     make(map[int64]*block),
+			maxBytes:   cfg.MemorySize,
+			ranges:     newRangeSet(),
+			// No states: the lock-free fast path is a disk pread, and there
+			// is no disk here.
+		}
+		b.alloc.maxFree = max(min(int(b.maxBytes/blockSize), maxReuseBlocks), 1)
+		return b, nil
 	}
 
 	var (
@@ -355,7 +390,7 @@ func (b *Buffer) writeRegion(blockOff int64, lo, hi int, src []byte) error {
 	// Cache a new block only if there's room under both the per-stream ceiling
 	// and the pool budget; otherwise take the write-through path (to disk, no
 	// RAM growth).
-	canCache := b.bytesInRAM+blockSize <= b.maxBytes && !b.pool.wouldExceedMemory()
+	canCache := b.memoryOnly || (b.bytesInRAM+blockSize <= b.maxBytes && !b.pool.wouldExceedMemory())
 	b.mu.RUnlock()
 
 	// Resident block, or room to cache one → cached path. Needs the
@@ -376,12 +411,16 @@ func (b *Buffer) writeRegion(blockOff int64, lo, hi int, src []byte) error {
 		if !ok {
 			var err error
 			if blk, err = b.acquireBlockLocked(blockOff); err != nil {
+				evicted := b.takePendingEvictsLocked()
 				b.mu.Unlock()
+				b.notifyEvicted(evicted)
 				return err
 			}
 		}
 		err := b.writeIntoBlockLocked(blk, lo, hi, src)
+		evicted := b.takePendingEvictsLocked()
 		b.mu.Unlock()
+		b.notifyEvicted(evicted)
 		return err
 	}
 
@@ -524,6 +563,13 @@ func (b *Buffer) ReadAt(p []byte, off int64) (int, error) {
 		if blk, ok := b.blocks[blockOff]; ok {
 			copy(p[dstLo:dstHi], blk.data[readLo:readHi])
 			ramServed = true
+		} else if b.file == nil {
+			// MemoryOnly: a present range always has its block resident
+			// (dropping a block removes its range), so this is unreachable;
+			// fail safe rather than dereference the missing file.
+			b.mu.RUnlock()
+			b.statsMisses.Add(1)
+			return 0, ErrNotPresent
 		} else {
 			// Disk read. pread is thread-safe; a concurrent write-through
 			// pwrite to a *different* range is fine, and the caller
@@ -629,6 +675,10 @@ func (b *Buffer) discard(off, length int64) int64 {
 
 	// Punch on disk outside the lock — file ops are thread-safe and the
 	// caller doesn't want to block other RAM-only readers behind a syscall.
+	if b.file == nil {
+		b.statsReclaimed.Add(removed)
+		return removed
+	}
 	if err := punchHole(b.file, off, length); err == nil {
 		b.statsPunches.Add(1)
 		b.statsReclaimed.Add(removed)
@@ -772,6 +822,9 @@ func (b *Buffer) Sync() error {
 	if b.closed.Load() {
 		return ErrClosed
 	}
+	if b.file == nil {
+		return nil // MemoryOnly: nothing to persist
+	}
 	b.mu.Lock()
 	// Flush every dirty block under the exclusive lock — flushBlockLocked
 	// requires it (releasing mu around the pwrite risks a torn write; see
@@ -811,7 +864,7 @@ func (b *Buffer) Close() error {
 	// be touching a block's memory as we unmap it.
 	b.mu.Lock()
 	for off, blk := range b.blocks {
-		if !blk.isClean() {
+		if !blk.isClean() && b.file != nil {
 			// Best effort: a failed flush here just loses data the
 			// caller never Synced. Surface no error to keep semantics
 			// simple — Close is also the cleanup path.
@@ -844,6 +897,9 @@ func (b *Buffer) Close() error {
 	// weight, and a single hint reclaims them all at once instead of
 	// waiting for the kernel to do it lazily under memory pressure.
 	// No-op on non-Linux.
+	if b.file == nil {
+		return nil
+	}
 	adviseDontNeedAll(b.file)
 
 	closeErr := b.file.Close()
@@ -928,7 +984,14 @@ func (b *Buffer) acquireBlockLocked(blockOff int64) (*block, error) {
 	// error) is load-bearing: evictOneLocked with an empty LRU evicts nothing
 	// and returns no error, and retrying it while the pool stays over budget
 	// would spin forever under the exclusive lock.
-	for b.bytesInRAM+blockSize > b.maxBytes || b.pool.wouldExceedMemory() {
+	if b.memoryOnly && b.bytesInRAM+blockSize <= b.maxBytes && b.pool.wouldExceedMemory() {
+		// MemoryOnly under pool pressure only: dropping a block loses it, so
+		// don't empty this stream's read-ahead for the pool's sake. Swap one
+		// block out for the new one, so the stream stops growing but keeps
+		// what it has.
+		_, _ = b.evictOneLocked()
+	}
+	for b.bytesInRAM+blockSize > b.maxBytes || (!b.memoryOnly && b.pool.wouldExceedMemory()) {
 		evicted, err := b.evictOneLocked()
 		if evicted {
 			continue
@@ -946,7 +1009,7 @@ func (b *Buffer) acquireBlockLocked(blockOff int64) (*block, error) {
 	buf := (*bufPtr)[:blockSize]
 
 	// Load from disk if any part of this block is known to be present.
-	if b.ranges.anyPresent(blockOff, blockSize) {
+	if b.file != nil && b.ranges.anyPresent(blockOff, blockSize) {
 		if _, err := b.file.ReadAt(buf, blockOff); err != nil && !errors.Is(err, io.EOF) {
 			b.alloc.put(bufPtr)
 			return nil, fmt.Errorf("buffer: load block %d: %w", blockOff, err)
@@ -991,6 +1054,20 @@ func (b *Buffer) dropBlockLocked(blk *block) {
 // actually evicted — (false, nil) means there was nothing to evict, and the
 // caller must not retry, or it would spin forever. Caller holds b.mu.
 func (b *Buffer) evictOneLocked() (bool, error) {
+	if b.memoryOnly {
+		// Nowhere to flush: drop the least recently written block, dirty or
+		// not, and stop counting its bytes as present.
+		blk := b.lruTail
+		if blk == nil {
+			return false, nil
+		}
+		b.dropBlockLocked(blk)
+		if removed := b.rangesRemove(blk.off, blockSize); removed > 0 {
+			b.pendingEvicts = append(b.pendingEvicts, Range{Off: blk.off, Size: blockSize})
+		}
+		b.statsEvictions.Add(1)
+		return true, nil
+	}
 	for blk := b.lruTail; blk != nil; blk = blk.prev {
 		if blk.isClean() {
 			b.dropBlockLocked(blk)
@@ -1035,6 +1112,27 @@ func (b *Buffer) flushBlockLocked(blk *block) error {
 	}
 	blk.clearDirty()
 	return nil
+}
+
+// takePendingEvictsLocked hands over the ranges dropped under b.mu (MemoryOnly)
+// so the caller can report them after unlocking. Caller holds b.mu.
+func (b *Buffer) takePendingEvictsLocked() []Range {
+	if len(b.pendingEvicts) == 0 {
+		return nil
+	}
+	evicted := b.pendingEvicts
+	b.pendingEvicts = nil
+	return evicted
+}
+
+// notifyEvicted reports dropped ranges to onEvict. Call without b.mu held.
+func (b *Buffer) notifyEvicted(evicted []Range) {
+	if b.onEvict == nil {
+		return
+	}
+	for _, r := range evicted {
+		b.onEvict(r.Off, r.Size)
+	}
 }
 
 // -----------------------------------------------------------------------

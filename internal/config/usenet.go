@@ -130,6 +130,13 @@ type Usenet struct {
 	ImportAvailabilitySamplePercent int    `json:"import_availability_sample_percent,omitempty"` // Percentage of segments to check when adding an NZB (1-100, default: 1)
 	DiskBufferPath                  string `json:"disk_buffer_path,omitempty"`                   // Path for disk buffer storage (empty = main_path/usenet/streams)
 
+	// StreamInMemory keeps usenet streams in RAM only: nothing is written to
+	// DiskBufferPath, and usenet files skip the DFS mount cache too (debrid
+	// files still use it). A part pushed out of RAM is downloaded again if it
+	// is read. Saves SSD wear on setups that stream all day. Off by default;
+	// buffer_memory caps the RAM each layer uses.
+	StreamInMemory bool `json:"stream_in_memory,omitempty"`
+
 	// BufferMemory caps the total RAM the usenet streaming buffers hold across
 	// all open streams, e.g. "512MB". Per-stream buffers stay generous for
 	// smooth playback; this bounds the aggregate so many concurrent streams

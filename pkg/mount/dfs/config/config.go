@@ -50,6 +50,11 @@ type FuseConfig struct {
 	PrewarmMaxBytes      int64
 	UsenetPreCacheOnOpen bool
 
+	// UsenetMemoryOnly (usenet.stream_in_memory) keeps usenet files' cache
+	// items in RAM: no data file, no metadata file. Debrid files still use
+	// the disk cache.
+	UsenetMemoryOnly bool
+
 	// File system settings
 	UID   uint32
 	GID   uint32
@@ -145,6 +150,7 @@ func ParseFuseConfig() *FuseConfig {
 	fuseConfig.SiloAPIKey = cfg.SiloAPIKey
 	fuseConfig.PrewarmMaxBytes = cfg.PrewarmMaxSizeBytes()
 	fuseConfig.UsenetPreCacheOnOpen = mainCfg.Usenet.PreCacheOnOpen
+	fuseConfig.UsenetMemoryOnly = mainCfg.Usenet.StreamInMemory
 
 	fuseConfig.UID = cfg.UID
 	fuseConfig.GID = cfg.GID

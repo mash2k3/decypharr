@@ -497,6 +497,14 @@ func (c *Cache) storeDiskStats(candidates []candidateEntry, removed map[string]s
 // so a re-opened item can serve its cached bytes immediately without
 // re-downloading.
 func (c *Cache) newItem(key, entryName, filename string, fileSize int64) (*CacheItem, error) {
+	entry, err := c.manager.GetEntryByName(entryName, filename)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get storage entry: %w", err)
+	}
+	if c.config.UsenetMemoryOnly && entry.IsNZB() {
+		return c.newMemoryOnlyItem(key, entryName, filename, fileSize, entry)
+	}
+
 	itemDir := filepath.Join(c.config.CacheDir, entryName)
 	if err := os.MkdirAll(itemDir, 0o755); err != nil {
 		return nil, fmt.Errorf("failed to create item dir: %w", err)
@@ -564,11 +572,6 @@ func (c *Cache) newItem(key, entryName, filename string, fileSize int64) (*Cache
 	info.ATime = utils.Now()
 	_logger := c.logger.With().Str("entry", entryName).Str("filename", filename).Logger()
 	log := logger.NewRateLimitedLogger(logger.WithLogger(_logger))
-	entry, err := c.manager.GetEntryByName(entryName, filename)
-	if err != nil {
-		_ = buf.Close()
-		return nil, fmt.Errorf("failed to get storage entry: %w", err)
-	}
 
 	item = &CacheItem{
 		cache:    c,
@@ -585,6 +588,57 @@ func (c *Cache) newItem(key, entryName, filename string, fileSize int64) (*Cache
 	item.startMetaWriter()
 	item.markMetadataDirty()
 	return item, nil
+}
+
+// newMemoryOnlyItem builds a cache item for a usenet file when
+// usenet.stream_in_memory is on: the buffer lives in RAM only and nothing is
+// written under CacheDir (no data file, no metadata). A block pushed out of
+// RAM leaves info.Rs through onBufferEvict and is downloaded again if read;
+// usenet segments are cheap to fetch again, so this trades a rare
+// re-download for no disk writes.
+func (c *Cache) newMemoryOnlyItem(key, entryName, filename string, fileSize int64, entry *storage.Entry) (*CacheItem, error) {
+	var item *CacheItem
+	buf, err := c.pool.NewBuffer(buffer.Config{
+		MemorySize: memoryOnlyItemSize(c.config.ReadAheadSize, c.config.ChunkSize),
+		MemoryOnly: true,
+		TotalSize:  fileSize,
+		OnEvict: func(off, length int64) {
+			if item != nil {
+				item.onBufferEvict(off, length)
+			}
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create buffer: %w", err)
+	}
+	now := utils.Now()
+	_logger := c.logger.With().Str("entry", entryName).Str("filename", filename).Logger()
+	log := logger.NewRateLimitedLogger(logger.WithLogger(_logger))
+	item = &CacheItem{
+		cache:      c,
+		key:        key,
+		entry:      entry,
+		filename:   filename,
+		buf:        buf,
+		memoryOnly: true,
+		info:       ItemInfo{Size: fileSize, ModTime: now, ATime: now},
+		logger:     log.Rate(buildCacheKey(entryName, filename)),
+	}
+	item.downloaders = NewDownloaders(c.ctx, c.manager, item, c.config)
+	item.startMetaWriter()
+	return item, nil
+}
+
+// memoryOnlyItemSize is a memory-only item's RAM ceiling: room for the
+// read-ahead window and some history, so blocks fetched ahead aren't pushed
+// out before they're read. Between 64 MB and 512 MB; the DFS pool's
+// buffer_memory still bounds all items together.
+func memoryOnlyItemSize(readAhead, chunk int64) int64 {
+	const (
+		floor   = 64 << 20
+		ceiling = 512 << 20
+	)
+	return min(max(4*readAhead+4*chunk, floor), ceiling)
 }
 
 // evictLoop runs periodic evict
@@ -1013,6 +1067,10 @@ type CacheItem struct {
 	buf      *buffer.Buffer
 	metaPath string
 
+	// memoryOnly: a usenet item under usenet.stream_in_memory. Its buffer
+	// has no disk file and no metadata is written.
+	memoryOnly bool
+
 	info ItemInfo
 
 	opens       atomic.Int32 // Number of open handles (prevents eviction)
@@ -1081,6 +1139,10 @@ func (item *CacheItem) markMetadataDirty() {
 }
 
 func (item *CacheItem) flushMetadata(force bool) {
+	if item.memoryOnly {
+		item.metaDirty.Store(false) // nothing is kept on disk to describe
+		return
+	}
 	if !force && !item.metaDirty.Load() {
 		return
 	}
@@ -1302,6 +1364,9 @@ func (item *CacheItem) ReadAtContext(ctx context.Context, p []byte, off int64) (
 	if err := dls.DownloadWithRetry(ctx, r, priority); err != nil {
 		return 0, fmt.Errorf("download failed: %w", err)
 	}
+	if item.memoryOnly {
+		return item.readMemoryOnly(ctx, dls, p, off, readSize, r, priority)
+	}
 
 	// Read via the buffer. It serves from its in-RAM block cache when hot
 	// and from its sparse disk file otherwise.
@@ -1336,6 +1401,37 @@ func (item *CacheItem) ReadAtContext(ctx context.Context, p []byte, off int64) (
 		return n, fmt.Errorf("buffer reported missing range at %d+%d: %w", off, len(p), err)
 	}
 	return n, err
+}
+
+// memoryOnlyReadAttempts bounds how often a memory-only read downloads a range
+// again after its blocks were pushed out of RAM between download and read.
+const memoryOnlyReadAttempts = 4
+
+// readMemoryOnly is ReadAtContext's read step for a memory-only item. The
+// range was just downloaded, but other writes (read-ahead, other readers)
+// can push its blocks out of RAM before the read lands, which a disk-backed
+// item never sees. Then the range has already left info.Rs (onBufferEvict),
+// so download it again and retry instead of failing the read.
+func (item *CacheItem) readMemoryOnly(ctx context.Context, dls *Downloaders, p []byte, off, readSize int64, r ranges.Range, priority bool) (int, error) {
+	if item.buf == nil {
+		return 0, errors.New("cache file closed")
+	}
+	for attempt := 1; ; attempt++ {
+		n, err := item.buf.ReadAt(p, off)
+		if err == nil || errors.Is(err, io.EOF) {
+			if n > 0 {
+				dls.RecordPlaybackActivity(int64(n), off, readSize, item.info.Size)
+			}
+			item.buf.SetReadHead(off + int64(n))
+			return n, err
+		}
+		if !errors.Is(err, buffer.ErrNotPresent) || attempt >= memoryOnlyReadAttempts {
+			return n, fmt.Errorf("buffer reported missing range at %d+%d: %w", off, len(p), err)
+		}
+		if derr := dls.DownloadWithRetry(ctx, r, priority); derr != nil {
+			return 0, fmt.Errorf("download failed: %w", derr)
+		}
+	}
 }
 
 // WriteAtNoOverwrite writes only the bytes in p that aren't already cached.

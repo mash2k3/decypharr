@@ -184,6 +184,7 @@ func (vf *File) getOrCreateStreamingReader() *reader.StreamingReader {
 				reader.WithMaxConnections(readerConfig.MaxConnections),
 				reader.WithPrefetchAhead(readerConfig.PrefetchAhead),
 				reader.WithDiskPath(readerConfig.DiskPath),
+				reader.WithMemoryOnly(cfg.Usenet.StreamInMemory),
 				reader.WithLogger(vf.logger),
 			)
 		} else {
@@ -195,6 +196,7 @@ func (vf *File) getOrCreateStreamingReader() *reader.StreamingReader {
 				reader.WithMaxConnections(readerConfig.MaxConnections),
 				reader.WithPrefetchAhead(readerConfig.PrefetchAhead),
 				reader.WithDiskPath(readerConfig.DiskPath),
+				reader.WithMemoryOnly(cfg.Usenet.StreamInMemory),
 				reader.WithLogger(vf.logger),
 			)
 		}
@@ -284,6 +286,7 @@ func (vf *File) newReaderForRange(start, end int64) (io.ReadCloser, error) {
 			reader.WithMaxConnections(readerConfig.MaxConnections),
 			reader.WithPrefetchAhead(readerConfig.PrefetchAhead),
 			reader.WithDiskPath(readerConfig.DiskPath),
+			reader.WithMemoryOnly(cfg.Usenet.StreamInMemory),
 		)
 	} else {
 		r, err = reader.NewStreamingReader(
@@ -294,6 +297,7 @@ func (vf *File) newReaderForRange(start, end int64) (io.ReadCloser, error) {
 			reader.WithMaxConnections(readerConfig.MaxConnections),
 			reader.WithPrefetchAhead(readerConfig.PrefetchAhead),
 			reader.WithDiskPath(readerConfig.DiskPath),
+			reader.WithMemoryOnly(cfg.Usenet.StreamInMemory),
 		)
 	}
 
