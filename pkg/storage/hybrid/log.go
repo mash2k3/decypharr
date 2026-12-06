@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"time"
 )
 
 // Log format:
@@ -62,6 +63,30 @@ type appendLog struct {
 	path     string
 	writePos int64
 	version  uint32 // File format version (for backward compatibility)
+
+	// truncatedTail is how many bytes Iterate cut off the end of the file
+	// because the last record there could not be read (see Iterate).
+	truncatedTail int64
+	tailBackup    string // copy of the file taken before that cut
+}
+
+// backupFile copies the whole log next to itself before recovery changes it.
+func (l *appendLog) backupFile() (string, error) {
+	dst := fmt.Sprintf("%s.corrupt-%s", l.path, time.Now().UTC().Format("20060102-150405"))
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		return "", err
+	}
+	if _, err := io.Copy(out, io.NewSectionReader(l.file, 0, l.writePos)); err != nil {
+		out.Close()
+		_ = os.Remove(dst)
+		return "", err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(dst)
+		return "", err
+	}
+	return dst, nil
 }
 
 // openAppendLog opens an existing log or creates a new one
@@ -309,10 +334,25 @@ func (l *appendLog) Iterate(fn func(*LogRecord) error) error {
 	for pos < fileSize {
 		record, nextPos, err := readRecordFrom(r, pos, l.version, fixed[:], &sbuf)
 		if err != nil {
-			if err == io.EOF {
-				break
+			// A record that cannot be read to the end is a write the process
+			// never finished (killed mid-append, disk full). Everything before
+			// it is intact, so cut the file there: refusing to open the store
+			// would stop the whole app from starting, and leaving the bytes in
+			// place would put every later append behind garbage.
+			backup, berr := l.backupFile()
+			if berr != nil {
+				return fmt.Errorf("unreadable record at %d (%v); could not back up before truncating: %w", pos, err, berr)
 			}
-			return err
+			l.tailBackup = backup
+			if err := l.file.Truncate(pos); err != nil {
+				return fmt.Errorf("truncate unreadable tail at %d: %w", pos, err)
+			}
+			if err := l.file.Sync(); err != nil {
+				return fmt.Errorf("sync after truncating tail: %w", err)
+			}
+			l.truncatedTail = fileSize - pos
+			l.writePos = pos
+			break
 		}
 		if err := fn(record); err != nil {
 			return err
