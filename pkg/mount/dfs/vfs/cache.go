@@ -102,7 +102,10 @@ type diskScanResult struct {
 	totalSize             int64
 	emptyDirsRemoved      int
 	orphanMetadataRemoved int
-	errors                int
+	// corruptMetadataRemoved counts items whose metadata could not be
+	// decoded (e.g. zero-filled after a crash) and whose files were deleted.
+	corruptMetadataRemoved int
+	errors                 int
 }
 
 type cleanupRunSummary struct {
@@ -277,6 +280,10 @@ func (c *Cache) scanDiskCandidates() diskScanResult {
 			// Read and parse metadata
 			var info ItemInfo
 			if err := decodeJSONFile(metaPath, &info); err != nil {
+				if !inMap && opens == 0 && c.removeCorruptCacheFiles(metaPath, dataPath, err) {
+					result.corruptMetadataRemoved++
+					continue
+				}
 				c.logger.Warn().Err(err).Str("path", metaPath).Msg("failed to read or parse cache metadata")
 				result.errors++
 				continue
@@ -633,9 +640,29 @@ func (c *Cache) cleanupItems(now time.Time, forceZeroOpen bool) int {
 	return evicted
 }
 
+// removeCorruptCacheFiles deletes a cache item whose metadata can't be
+// decoded, along with its data file. Without the metadata the cached ranges
+// are unknown, so the data is useless, and a skipped item is never counted or
+// evicted: it would sit on disk forever and warn on every scan. Callers must
+// only pass items that are not loaded and have no open handles. Reports
+// whether both files are gone.
+func (c *Cache) removeCorruptCacheFiles(metaPath, dataPath string, decodeErr error) bool {
+	if err := os.Remove(dataPath); err != nil && !os.IsNotExist(err) {
+		c.logger.Warn().Err(err).Str("path", dataPath).Msg("failed to remove cache data for corrupt metadata")
+		return false
+	}
+	if err := os.Remove(metaPath); err != nil && !os.IsNotExist(err) {
+		c.logger.Warn().Err(err).Str("path", metaPath).Msg("failed to remove corrupt cache metadata")
+		return false
+	}
+	c.logger.Warn().Err(decodeErr).Str("path", metaPath).Msg("removed cache item with corrupt metadata")
+	return true
+}
+
 func combineDiskScanResults(first, second diskScanResult) diskScanResult {
 	second.emptyDirsRemoved += first.emptyDirsRemoved
 	second.orphanMetadataRemoved += first.orphanMetadataRemoved
+	second.corruptMetadataRemoved += first.corruptMetadataRemoved
 	second.errors += first.errors
 	return second
 }
@@ -725,15 +752,16 @@ func (c *Cache) finalizeCleanupSummary(summary cleanupRunSummary) cleanupRunSumm
 
 func cleanupResultStats(summary cleanupRunSummary) map[string]interface{} {
 	return map[string]interface{}{
-		"cleanup_status":              summary.status,
-		"cleanup_result":              summary.result,
-		"cleanup_warning_count":       int64(summary.scan.errors),
-		"cleanup_freed_bytes":         summary.freedBytes,
-		"cleanup_removed_items":       int64(summary.removedDiskItems),
-		"cleanup_force_closed_items":  int64(summary.forcedClosedItems),
-		"cleanup_closed_idle_items":   int64(summary.closedIdleItems),
-		"cleanup_empty_dirs_removed":  int64(summary.scan.emptyDirsRemoved),
-		"cleanup_orphan_meta_removed": int64(summary.scan.orphanMetadataRemoved),
+		"cleanup_status":               summary.status,
+		"cleanup_result":               summary.result,
+		"cleanup_warning_count":        int64(summary.scan.errors),
+		"cleanup_freed_bytes":          summary.freedBytes,
+		"cleanup_removed_items":        int64(summary.removedDiskItems),
+		"cleanup_force_closed_items":   int64(summary.forcedClosedItems),
+		"cleanup_closed_idle_items":    int64(summary.closedIdleItems),
+		"cleanup_empty_dirs_removed":   int64(summary.scan.emptyDirsRemoved),
+		"cleanup_orphan_meta_removed":  int64(summary.scan.orphanMetadataRemoved),
+		"cleanup_corrupt_meta_removed": int64(summary.scan.corruptMetadataRemoved),
 	}
 }
 
@@ -844,17 +872,18 @@ func (c *Cache) PurgeCache() map[string]interface{} {
 	c.logPurgeSummary(summary)
 
 	return map[string]interface{}{
-		"purge_status":              summary.status,
-		"purge_result":              summary.result,
-		"purge_warning_count":       int64(summary.scan.errors),
-		"purge_freed_bytes":         summary.freedBytes,
-		"purge_removed_items":       int64(summary.removedDiskItems),
-		"purge_skipped_busy_items":  int64(summary.skippedBusyItems),
-		"purge_force_closed_items":  int64(summary.forcedClosed),
-		"purge_cache_size_before":   summary.sizeBefore,
-		"purge_cache_size_after":    summary.sizeAfter,
-		"purge_empty_dirs_removed":  int64(summary.scan.emptyDirsRemoved),
-		"purge_orphan_meta_removed": int64(summary.scan.orphanMetadataRemoved),
+		"purge_status":               summary.status,
+		"purge_result":               summary.result,
+		"purge_warning_count":        int64(summary.scan.errors),
+		"purge_freed_bytes":          summary.freedBytes,
+		"purge_removed_items":        int64(summary.removedDiskItems),
+		"purge_skipped_busy_items":   int64(summary.skippedBusyItems),
+		"purge_force_closed_items":   int64(summary.forcedClosed),
+		"purge_cache_size_before":    summary.sizeBefore,
+		"purge_cache_size_after":     summary.sizeAfter,
+		"purge_empty_dirs_removed":   int64(summary.scan.emptyDirsRemoved),
+		"purge_orphan_meta_removed":  int64(summary.scan.orphanMetadataRemoved),
+		"purge_corrupt_meta_removed": int64(summary.scan.corruptMetadataRemoved),
 	}
 }
 

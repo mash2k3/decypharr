@@ -468,3 +468,69 @@ func TestCleanupItems_ForceZeroOpenClosesRecentItems(t *testing.T) {
 		t.Fatalf("expected cache buffer to report closed after forced cleanup, got err=%v", err)
 	}
 }
+
+func writeCorruptCacheItem(t *testing.T, cacheDir string) (string, string) {
+	t.Helper()
+	entryDir := filepath.Join(cacheDir, "entry")
+	if err := os.MkdirAll(entryDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	metaPath := filepath.Join(entryDir, "video.mkv.json")
+	dataPath := filepath.Join(entryDir, "video.mkv")
+	// A metadata file zero-filled by a crash, as seen in the wild.
+	if err := os.WriteFile(metaPath, make([]byte, 512), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dataPath, []byte("cached bytes"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return metaPath, dataPath
+}
+
+func TestScanDiskCandidates_RemovesItemWithCorruptMetadata(t *testing.T) {
+	cacheDir := t.TempDir()
+	metaPath, dataPath := writeCorruptCacheItem(t, cacheDir)
+
+	c := newTestCache(cacheDir)
+	scan := c.scanDiskCandidates()
+
+	if scan.corruptMetadataRemoved != 1 {
+		t.Fatalf("expected 1 corrupt item removed, got %d", scan.corruptMetadataRemoved)
+	}
+	if scan.errors != 0 {
+		t.Fatalf("expected no scan errors once the item is removed, got %d", scan.errors)
+	}
+	for _, p := range []string{metaPath, dataPath} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("%s should be removed, stat err=%v", p, err)
+		}
+	}
+
+	// The next scan has nothing left to warn about.
+	if again := c.scanDiskCandidates(); again.errors != 0 || again.corruptMetadataRemoved != 0 {
+		t.Fatalf("second scan should be clean, got %+v", again)
+	}
+}
+
+func TestScanDiskCandidates_KeepsLoadedItemWithCorruptMetadata(t *testing.T) {
+	cacheDir := t.TempDir()
+	metaPath, dataPath := writeCorruptCacheItem(t, cacheDir)
+
+	c := newTestCache(cacheDir)
+	// A loaded item rewrites its metadata on its next save; don't pull its
+	// files out from under it.
+	c.items.Store(buildCacheKey("entry", "video.mkv"), &CacheItem{})
+	scan := c.scanDiskCandidates()
+
+	if scan.corruptMetadataRemoved != 0 {
+		t.Fatalf("loaded item must not be removed, got %d", scan.corruptMetadataRemoved)
+	}
+	if scan.errors != 1 {
+		t.Fatalf("expected the corrupt metadata to count as a warning, got %d", scan.errors)
+	}
+	for _, p := range []string{metaPath, dataPath} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("%s should be kept: %v", p, err)
+		}
+	}
+}

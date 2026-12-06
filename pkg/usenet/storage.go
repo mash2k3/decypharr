@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/sirrobot01/decypharr/internal/customerror"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -147,11 +148,24 @@ func (s *NZBStorage) AddNZB(nzb *storage.NZB) error {
 
 // GetNZB retrieves an NZB from file storage
 func (s *NZBStorage) GetNZB(id string) (*storage.NZB, error) {
+	return s.getNZB(id, false)
+}
+
+// GetNZBUncached retrieves an NZB like GetNZB, then asks the kernel to drop
+// the meta file from its page cache. For bulk one-off reads such as a repair
+// sweep: a sweep reads thousands of meta files (often megabytes each) that
+// nothing reads again soon, and the cached copies are charged to the
+// container's memory, so its memory use climbs by gigabytes.
+func (s *NZBStorage) GetNZBUncached(id string) (*storage.NZB, error) {
+	return s.getNZB(id, true)
+}
+
+func (s *NZBStorage) getNZB(id string, dropCache bool) (*storage.NZB, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	path := s.metaFilePath(id)
-	data, err := os.ReadFile(path)
+	data, err := readMetaFile(path, dropCache)
 	if err != nil {
 		if os.IsNotExist(err) {
 			// Only call the manifest missing when its directory is there: an
@@ -171,6 +185,25 @@ func (s *NZBStorage) GetNZB(id string) (*storage.NZB, error) {
 	}
 
 	return protoToNZB(&pb), nil
+}
+
+// readMetaFile reads a whole meta file; with dropCache it then drops the
+// file's pages from the kernel's page cache.
+func readMetaFile(path string, dropCache bool) ([]byte, error) {
+	if !dropCache {
+		return os.ReadFile(path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+	dropFileCache(f)
+	return data, nil
 }
 
 // GetNZBHeader retrieves an NZB. Currently identical to GetNZB — this fork's
