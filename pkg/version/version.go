@@ -12,7 +12,7 @@ func (i Info) String() string {
 }
 
 var (
-	Version = "2.5.29"
+	Version = "2.5.30"
 	Channel = "dev"
 	// Build info injected at compile time via ldflags
 )
