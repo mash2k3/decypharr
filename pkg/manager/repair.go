@@ -672,8 +672,12 @@ func (r *Repair) RecordLiveReadFailure(infoHash, entryName, fileName string, siz
 			Msg("Live read failed without proof the file is gone; not marking it broken")
 		return
 	}
-	reason := "usenet_segment_missing"
+	r.markFileBroken(entry, entryName, fileName, "usenet_segment_missing", size)
+}
 
+// markFileBroken records one file of an entry as broken for repair.
+func (r *Repair) markFileBroken(entry *storage.Entry, entryName, fileName, reason string, size int64) {
+	infoHash := entry.InfoHash
 	h, _ := r.manager.storage.GetEntryHealth(entryName)
 	if h == nil {
 		h = &storage.EntryHealth{EntryName: entryName, Protocol: entry.Protocol}
@@ -709,7 +713,7 @@ func (r *Repair) RecordLiveReadFailure(infoHash, entryName, fileName string, siz
 	h.Dirty = false
 
 	r.logger.Info().Str("entry", entryName).Str("file", fileName).Str("reason", reason).
-		Msg("Marking broken from live mounted-read failure")
+		Msg("Marking file broken")
 	r.saveHealth(h)
 }
 

@@ -65,6 +65,7 @@ type Manager struct {
 
 	customFolders *CustomFolders
 	mountManager  MountManager
+	volumes       volumeChecker // volumeorder.go
 
 	startTime     time.Time
 	usenetTimeout time.Duration
@@ -429,6 +430,8 @@ func (m *Manager) Start(ctx context.Context) error {
 		}
 	}()
 
+	go m.openVolumeState()
+
 	// Start workers
 	if err := m.StartWorker(ctx); err != nil {
 		return fmt.Errorf("failed to start manager worker: %w", err)
@@ -480,6 +483,8 @@ func (m *Manager) Stop() error {
 		m.logger.Info().Msg("Closing active download queue")
 		m.jobQueue.Close()
 	}
+
+	m.suspendVolumeCheck()
 
 	// Close usenet connection manager if active
 	if m.usenet != nil {

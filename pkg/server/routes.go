@@ -70,6 +70,12 @@ func (s *Server) WebRoutes() http.Handler {
 			r.Delete("/repair/health/{name}", s.handleDeleteEntryHealth)
 			r.Post("/repair/health/{name}/check", s.handleRecheckEntry)
 
+			// Old imports with RAR volumes in the wrong order
+			r.Get("/volume-order", s.handleVolumeOrder)
+			r.Post("/volume-order/run", s.handleVolumeOrderRun)
+			r.Post("/volume-order/stop", s.handleVolumeOrderStop)
+			r.Post("/volume-order/{action}/{id}", s.handleVolumeOrderAction)
+
 			// CLI sync endpoint — returns entries changed since a given Unix timestamp
 			r.Get("/sync/changes", s.handleSyncChanges)
 

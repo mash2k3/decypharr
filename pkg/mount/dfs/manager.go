@@ -141,6 +141,11 @@ func (m *Manager) PurgeCache() (map[string]any, error) {
 	return m.vfs.PurgeCache(), nil
 }
 
+// DropCachedFile removes one file's cached bytes; false when it is open.
+func (m *Manager) DropCachedFile(entryName, filename string) bool {
+	return m.vfs == nil || m.vfs.DropCachedFile(entryName, filename)
+}
+
 func (m *Manager) Type() string {
 	return "dfs"
 }
