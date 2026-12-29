@@ -42,6 +42,7 @@ const (
 	volumeCheckRate  = 10 << 20         // bytes per second
 	volumeCheckQuiet = 30 * time.Second // wait until no file was read for this long
 	volumeStateFile  = "volume_order.json"
+	volumeRules      = 2   // raised when results saved by older versions can be wrong
 	volumeSample     = 200 // imports read to estimate the download
 )
 
@@ -85,11 +86,33 @@ type VolumeStatus struct {
 
 type volumeState struct {
 	Run VolumeRun `json:"run"`
+	// Rules is the volumeRules the results were made with.
+	Rules int `json:"rules"`
 	// Old lists the imports that were there when this version first started:
 	// later ones have their volumes in order.
 	Old     []string                `json:"old"`
 	Checked map[string]bool         `json:"checked"`
 	Files   map[string][]VolumeFile `json:"files"`
+}
+
+// dropOldResults forgets results of 2.5.33, which misread RAR4 headers and
+// could say a part is missing from a good file. Fixed files stay, for Undo.
+func (s *volumeState) dropOldResults() {
+	s.Rules = volumeRules
+	s.Checked = map[string]bool{}
+	for id, files := range s.Files {
+		var fixed []VolumeFile
+		for _, f := range files {
+			if f.Status == volumesFixed {
+				fixed = append(fixed, f)
+			}
+		}
+		if len(fixed) == 0 {
+			delete(s.Files, id)
+			continue
+		}
+		s.Files[id], s.Checked[id] = fixed, true
+	}
 }
 
 type volumeChecker struct {
@@ -130,7 +153,7 @@ func (m *Manager) openVolumeState() {
 				v.mu.Unlock()
 				return
 			}
-			v.st = volumeState{Old: ids, Run: VolumeRun{Status: "idle"}}
+			v.st = volumeState{Rules: volumeRules, Old: ids, Run: VolumeRun{Status: "idle"}}
 			defer func() {
 				v.mu.Lock()
 				m.saveVolumes()
@@ -142,6 +165,11 @@ func (m *Manager) openVolumeState() {
 		}
 		if v.st.Files == nil {
 			v.st.Files = map[string][]VolumeFile{}
+		}
+		if v.st.Rules < volumeRules {
+			m.logger.Info().Int("imports", len(v.st.Checked)).Msg("Volume order results of an older version dropped; those imports are checked again")
+			v.st.dropOldResults()
+			m.saveVolumes()
 		}
 		v.loaded = true
 		if resume = v.st.Run.Status == "running"; resume {
