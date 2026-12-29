@@ -263,6 +263,11 @@ func (m *Manager) PurgeCache() map[string]interface{} {
 	return m.cache.PurgeCache()
 }
 
+// DropCachedFile removes one file's cached bytes; false when it is open.
+func (m *Manager) DropCachedFile(entryName, filename string) bool {
+	return m.cache == nil || m.cache.DropFile(entryName, filename)
+}
+
 func buildFileKey(parent, name string) string {
 	if parent == "" {
 		return name

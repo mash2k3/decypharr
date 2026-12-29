@@ -565,3 +565,34 @@ func TestMemoryOnlyItemWritesNoMetadata(t *testing.T) {
 		t.Fatalf("memory-only item wrote %d entries under the cache dir", len(entries))
 	}
 }
+
+func TestDropFileRemovesOneFileUnlessOpen(t *testing.T) {
+	c := newTestCache(t.TempDir())
+	dir := filepath.Join(c.config.CacheDir, "entry")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a.mkv", "a.mkv.json", "b.mkv", "b.mkv.json"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	item := &CacheItem{cache: c, key: "entry/a.mkv", metaPath: filepath.Join(dir, "a.mkv.json")}
+	item.opens.Store(1)
+	c.items.Store(item.key, item)
+	c.itemCount.Store(1)
+	if c.DropFile("entry", "a.mkv") {
+		t.Fatal("dropped an open file")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a.mkv")); err != nil {
+		t.Fatal("an open file's data was removed")
+	}
+	c.items.Delete(item.key)
+	if !c.DropFile("entry", "a.mkv") || !c.DropFile("entry", "never-cached.mkv") {
+		t.Fatal("not dropped")
+	}
+	left, _ := filepath.Glob(filepath.Join(dir, "*"))
+	if len(left) != 2 || filepath.Base(left[0]) != "b.mkv" {
+		t.Fatalf("left: %v", left)
+	}
+}

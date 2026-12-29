@@ -941,6 +941,32 @@ func (c *Cache) PurgeCache() map[string]interface{} {
 	}
 }
 
+// DropFile removes one file's cached bytes, from memory and disk, because the
+// file's content changed. It returns false when the file is open.
+func (c *Cache) DropFile(entryName, filename string) bool {
+	c.cleanupMu.Lock()
+	defer c.cleanupMu.Unlock()
+	key := buildCacheKey(entryName, filename)
+	if item, ok := c.items.Load(key); ok {
+		if !item.claimForClose() {
+			return false
+		}
+		c.items.Delete(key)
+		c.itemCount.Add(-1)
+		if err := item.Close(); err != nil {
+			c.logger.Warn().Err(err).Str("key", key).Msg("failed to close cache item")
+		}
+	}
+	path := filepath.Join(c.config.CacheDir, entryName, filename)
+	for _, p := range []string{path + ".json", path} {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			c.logger.Warn().Err(err).Str("path", p).Msg("failed to remove cached file")
+			return false
+		}
+	}
+	return true
+}
+
 // Close shuts down the cache
 func (c *Cache) Close() error {
 	c.cancel()
