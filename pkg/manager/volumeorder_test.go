@@ -379,3 +379,24 @@ func TestVolumeCheckWaitsForPlayback(t *testing.T) {
 		t.Fatalf("a restart would forget the check: %s", b)
 	}
 }
+
+func TestOldVolumeResultsAreCheckedAgain(t *testing.T) {
+	st := volumeState{
+		Checked: map[string]bool{"ok": true, "bad": true, "handed": true, "mixed": true},
+		Files: map[string][]VolumeFile{
+			"bad":    {{Status: usenet.VolumesIncomplete}},
+			"handed": {{Status: volumesReplacing}},
+			"mixed":  {{File: "a", Status: volumesFixed}, {File: "b", Status: usenet.VolumesUnknown}},
+		},
+	}
+	st.dropOldResults()
+	if len(st.Checked) != 1 || !st.Checked["mixed"] {
+		t.Errorf("checked: %v", st.Checked)
+	}
+	if len(st.Files) != 1 || len(st.Files["mixed"]) != 1 || st.Files["mixed"][0].File != "a" {
+		t.Errorf("files: %v", st.Files)
+	}
+	if st.Rules != volumeRules {
+		t.Errorf("rules: %d", st.Rules)
+	}
+}
