@@ -330,6 +330,37 @@ func TestOldImportsWithSwappedVolumes(t *testing.T) {
 	}
 }
 
+// An import that only lost the end of its last article is told apart from one
+// with volumes out of order, and the same fix gives the end back.
+func TestOldImportWithOnlyItsEndCut(t *testing.T) {
+	f := newVolumeFixture(t)
+	f.add(t, "end", []int{0, 1, 2, 3, 4, 5, 6}, false)
+	f.add(t, "swapped", []int{0, 1, 3, 2, 4, 5, 6}, false)
+	nzb, err := f.m.usenet.NZBStorage().GetNZBUncached("end")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := &nzb.Files[0]
+	last := &file.Segments[len(file.Segments)-1]
+	last.Bytes, last.EndOffset, file.Size = last.Bytes-30, last.EndOffset-30, file.Size-30
+	if err := f.m.usenet.NZBStorage().AddNZB(nzb); err != nil {
+		t.Fatal(err)
+	}
+	got := f.check(t)
+	if x := got["end"]; x.Status != usenet.VolumesSwapped || !x.CutEnd || x.Tail != nil {
+		t.Fatalf("cut end: %+v", x)
+	}
+	if x := got["swapped"]; x.Status != usenet.VolumesSwapped || x.CutEnd {
+		t.Fatalf("swapped: %+v", x)
+	}
+	if err := f.m.FixVolumes("end"); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(f.read(t, "end"), volMovie) {
+		t.Fatal("the end is still missing after the fix")
+	}
+}
+
 // A check cut short by a restart carries on, without repeating imports.
 func TestVolumeCheckResumes(t *testing.T) {
 	f := newVolumeFixture(t)

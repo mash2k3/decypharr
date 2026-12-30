@@ -61,6 +61,19 @@ type VolumeFile struct {
 	Dropped int           `json:"dropped,omitempty"`
 	Tail    map[int]int64 `json:"tail,omitempty"`
 	Sum     string        `json:"sum,omitempty"`
+	// CutEnd is only set in API answers (onlyCutEnd).
+	CutEnd bool `json:"cut_end,omitempty"`
+}
+
+// onlyCutEnd reports whether every volume was in its place and only the file's last
+// article is cut short. That is most often what lies after the video, so the
+// file plays; the page shouldn't call it "wrong order".
+func (f VolumeFile) onlyCutEnd() bool {
+	if f.Moved > 0 || f.Dropped > 0 || len(f.Tail) != 1 || len(f.Order) == 0 {
+		return false
+	}
+	_, ok := f.Tail[f.Order[len(f.Order)-1]-1]
+	return ok
 }
 
 // VolumeRun is the state of the check.
@@ -235,6 +248,7 @@ func (m *Manager) VolumeCheckStatus(estimate bool) (VolumeStatus, error) {
 		}
 		for _, f := range v.st.Files[id] {
 			out.Counts[f.Status]++
+			f.CutEnd = f.onlyCutEnd()
 			f.Order, f.Tail, f.Sum = nil, nil, ""
 			out.Files = append(out.Files, f)
 		}
