@@ -1265,6 +1265,19 @@ var replacementCleanupReasons = map[string]struct{}{
 	"media_probe_failed":       {},
 	"media_no_playable_stream": {},
 	"media_header_invalid":     {},
+	"usenet_manifest_missing":  {},
+	"usenet_manifest_invalid":  {},
+	// Debrid files: a dead file no library item plays (an extra in a pack).
+	"hoster_unavailable":    {},
+	"missing_provider_link": {},
+	"empty_download_link":   {},
+}
+
+// sameBrokenFile reports whether a broken record is the file being acknowledged.
+// A file nobody registered has no ID on its record and matches by name and hash.
+func sameBrokenFile(broken storage.BrokenFile, req ReplacementAckRequest) bool {
+	return broken.FileName == req.FileName && broken.InfoHash == req.InfoHash &&
+		(broken.CliDebridID == req.CliDebridID || broken.CliDebridID == 0)
 }
 
 type replacementVerifyTarget struct {
@@ -1479,8 +1492,7 @@ func (r *Repair) AcknowledgeReplacement(req ReplacementAckRequest) (*Replacement
 	healthMatched := false
 	if health != nil {
 		for _, broken := range health.BrokenFiles {
-			if broken.EntryName == req.EntryName && broken.FileName == req.FileName &&
-				broken.InfoHash == req.InfoHash && broken.CliDebridID == req.CliDebridID && broken.Reason == req.Reason {
+			if broken.EntryName == req.EntryName && sameBrokenFile(broken, req) && broken.Reason == req.Reason {
 				healthMatched = true
 				break
 			}
@@ -1527,7 +1539,7 @@ func (r *Repair) AcknowledgeReplacement(req ReplacementAckRequest) (*Replacement
 	} else {
 		remaining := make([]storage.BrokenFile, 0, len(health.BrokenFiles))
 		for _, broken := range health.BrokenFiles {
-			if broken.FileName == req.FileName && broken.InfoHash == req.InfoHash && broken.CliDebridID == req.CliDebridID {
+			if sameBrokenFile(broken, req) {
 				continue
 			}
 			remaining = append(remaining, broken)
@@ -1581,8 +1593,7 @@ func (r *Repair) clearAcknowledgedHealth(req ReplacementAckRequest) {
 	}
 	remaining := make([]storage.BrokenFile, 0, len(health.BrokenFiles))
 	for _, broken := range health.BrokenFiles {
-		if broken.FileName == req.FileName && broken.InfoHash == req.InfoHash &&
-			broken.CliDebridID == req.CliDebridID && broken.Reason == req.Reason {
+		if sameBrokenFile(broken, req) && broken.Reason == req.Reason {
 			continue
 		}
 		remaining = append(remaining, broken)
